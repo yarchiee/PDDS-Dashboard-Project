@@ -1,0 +1,15 @@
+room_id,room_name,floor,capacity
+R201,Room 201,2,6
+R202,Room 202,2,6
+R203,Room 203,2,8
+R204,Room 204,2,8
+R205,Room 205,2,8
+R301,Room 301,3,6
+R302,Room 302,3,6
+R303,Room 303,3,6
+R401,Room 401,4,8
+R501,Room 501,5,6
+R502,Room 502,5,8
+R601,Room 601,6,8
+R602,Room 602,6,6
+R603,Room 603,6,8

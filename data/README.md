@@ -1,7 +1,7 @@
 # Team 05 – Synthetic discussion-room data (NTHU Main Library)
 
 **SYNTHETIC DATA.** These records are generated; they are not real library bookings.
-Use them until the library's de-identified data arrives, then replace `data/*.csv` / `team05.db`.
+Use them until the library's de-identified data arrives, then replace `csv/*.csv` / `team05.db`.
 
 - Period: **2025-01-01 to 2026-08-31** (ROC 114/01/01 – 115/08/31), 608 days
 - Scope: NTHU Main Library, 14 discussion rooms
@@ -12,7 +12,7 @@ Use them until the library's de-identified data arrives, then replace `data/*.cs
 | File | What it is |
 |---|---|
 | `team05.db` | SQLite database with primary and foreign keys (use this in the dashboard) |
-| `data/*.csv` | The same seven tables as CSV |
+| `csv/*.csv` | The same seven tables as CSV |
 | `generate_data.py` | Rebuilds everything (`python generate_data.py`, fixed seed, about 1 min) |
 | `validate_data.py` | Checks the data against the library's rules (`python validate_data.py`) |
 

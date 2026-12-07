@@ -13,7 +13,7 @@ Real inputs
 Everything else (group sizes, no-show and cancellation rates, renewal behaviour, time-of-day
 and weekday patterns) is an ASSUMPTION; see README.md.
 
-Run:  python generate_data.py           -> writes data/*.csv and team05.db
+Run:  python generate_data.py           -> writes csv/*.csv and team05.db
 """
 
 import sqlite3
@@ -24,7 +24,7 @@ import pandas as pd
 
 SEED = 2026
 OUT = Path(__file__).parent
-DATA_DIR = OUT / "data"
+DATA_DIR = OUT / "csv"
 
 START, END = "2025-01-01", "2026-08-31"
 CALIBRATION_END = "2026-09-30"            # simulated for calibration only, not exported

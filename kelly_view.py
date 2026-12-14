@@ -1,153 +1,219 @@
 """
-Team 05 dashboard - Kelly's view: booked but empty, the 10 worst time slots
+Team 05 dashboard - Kelly's view, Rule 1: why are booked rooms given up?
 
-Question : In which weekday x hour slots are the most booked rooms left empty (no-show)?
-Metric   : rooms booked but not used, average per open day (out of 14 rooms).
-           No-show time is split by the minutes that overlap each hour (same as Ivy's heatmap),
-           then divided by the number of open days of that slot in the selected period,
-           so slots with more open days are not favoured.
-Chart    : horizontal bar chart, top 10 slots
-Filter   : academic period - uses the team's shared period dropdown
-Data     : data/team05.db (SYNTHETIC until the library data arrives)
-Read with: Ivy's booking-rate heatmap (how full each slot is)
+Question : When students give up a booked room, does someone else get to use it?
+Groups   : the database's own cancel_type (v_cancellation), no-shows left out (they are in the heatmap hover)
+             - Cancelled early : 30 min or more before the start
+             - Cancelled late  : less than 30 min before the start
+           plus
+             - Checked in, then ended 15+ min early : status 提早離開 / 提早結束 and the check-out time
+               (status_at) is at least 15 min before the booked end
+Bar      : share of all reservations (bookings + cancellations) in the period, split in two:
+             solid = the room stayed empty, light hatched = another booking used that room in the freed time
+Amber    : only "ended early": cancelled rooms are mostly used again, rooms left early mostly are not
+Filter   : the team's shared period dropdown; optionally the heatmap's clicked cell (weekday x start hour)
+Data     : data/private/team05_real.db (the library data, never commit it). On the synthetic database the
+           view says it needs the library data: that database has no cancellation or check-out times.
 
 ---------------------------------------------------------------------------------------------
 整合說明
 ---------------------------------------------------------------------------------------------
     from kelly_view import kelly_layout, register_kelly_callbacks
     app.layout = html.Div([..., kelly_layout(), ...])
-    register_kelly_callbacks(app, period_id="period", db_path="data/team05.db")
+    register_kelly_callbacks(app, period_id="period", db_path=DB, cell_id="cell")   # cell_id is optional
 """
 import sqlite3
+from functools import lru_cache
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
-from dash import dcc, html, Input, Output
+from dash import Input, Output, dcc, html
 
-DEFAULT_DB = Path(__file__).resolve().parent / "data" / "team05.db"
+DEFAULT_DB = Path(__file__).resolve().parent / "data" / "private" / "team05_real.db"
 
-TOP_N = 10
-PERIOD_NAMES = {"all": "All periods", "regular": "Regular weeks", "midterm": "Midterm period",
-                "final": "Final exam period", "winter_break": "Winter break",
-                "summer_break": "Summer break"}
-DAY_SHORT = {0: "Sun", 1: "Mon", 2: "Tue", 3: "Wed", 4: "Thu", 5: "Fri", 6: "Sat"}
+EXAM = ["midterm", "final"]
+SHORT = {"all": "the whole year", "exam": "exam periods", "regular": "regular weeks", "midterm": "midterms",
+         "final": "final exams", "winter_break": "winter break", "summer_break": "summer break"}
+DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+GIVE_UP = ["Cancelled early (30+ min before)", "Cancelled late (under 30 min before)",
+           "Checked in, then ended 15+ min early"]
+CANCEL_KIND = {"early_cancel": GIVE_UP[0], "late_cancel": GIVE_UP[1]}     # v_cancellation.cancel_type
+ENDED = GIVE_UP[2]
+RULE_KINDS = [ENDED]                 # amber: releasing rooms on early check-out
+EARLY_END = ("提早結束", "提早離開")  # statuses of checked-in bookings that ended before the booked end
+EARLY_MIN = 15                       # "ended early" = checked out at least this many minutes early
+
 
 # ---------------------------------------------------------------- 1. DATA
-# One row per day x 1-hour slot (08-22) while the library is open: room-hours left empty by
-# no-shows. A booking is split by the minutes that overlap each hour (Ivy's definition).
-# strftime('%s') is used instead of unixepoch() so it also works on older SQLite versions.
-SQL = """
-WITH RECURSIVE hours(hour) AS (
-    SELECT 8 UNION ALL SELECT hour + 1 FROM hours WHERE hour < 21
-), slots AS (
-    SELECT c.date, c.period_type, h.hour,
-           printf('%02d:00', h.hour)     AS slot_start,
-           printf('%02d:00', h.hour + 1) AS slot_end,
-           max(0, coalesce(
-               strftime('%s', c.date || ' ' || min(c.close_time, printf('%02d:00', h.hour + 1))) -
-               strftime('%s', c.date || ' ' || max(c.open_time,  printf('%02d:00', h.hour))), 0
-           )) AS open_seconds
-    FROM AcademicCalendar c CROSS JOIN hours h
-), noshow AS (
-    SELECT s.date, s.hour,
-           sum(strftime('%s', s.date || ' ' || min(s.slot_end, b.end_time)) -
-               strftime('%s', s.date || ' ' || max(s.slot_start, b.start_time))) AS seconds
-    FROM slots s JOIN Booking b
-      ON b.date = s.date AND b.start_time < s.slot_end AND b.end_time > s.slot_start
-    WHERE b.status = 'no_show'
-    GROUP BY s.date, s.hour
-)
-SELECT s.date, s.period_type, CAST(strftime('%w', s.date) AS INTEGER) AS weekday, s.hour,
-       coalesce(n.seconds, 0) / 3600.0 AS empty_room_hours
-FROM slots s LEFT JOIN noshow n ON n.date = s.date AND n.hour = s.hour
-WHERE s.open_seconds > 0
-"""
+def _minutes(t):
+    return t.str[:2].astype(int) * 60 + t.str[3:5].astype(int)
 
 
-def load(db_path=DEFAULT_DB):
-    with sqlite3.connect(db_path) as con:
-        return pd.read_sql_query(SQL, con)
+def is_library_db(db_path):
+    with sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True) as con:
+        return con.execute("SELECT 1 FROM sqlite_master WHERE name = 'booking_status'").fetchone() is not None
 
 
-def top_slots(df, period, n=TOP_N):
-    """Weekday x hour slots ranked by rooms booked but empty, per open day."""
-    d = df if period == "all" else df[df["period_type"] == period]
-    t = (d.groupby(["weekday", "hour"])
-          .agg(days=("date", "size"), empty=("empty_room_hours", "sum"))
-          .reset_index())
-    t["per_day"] = t["empty"] / t["days"]       # a 1-hour slot: room-hours per day = rooms
-    t["label"] = [f"{DAY_SHORT[w]} {h:02d}:00" for w, h in zip(t["weekday"], t["hour"])]
-    t["day_order"] = (t["weekday"] + 6) % 7      # Monday first, for a fixed order among ties
-    return t.sort_values(["per_day", "day_order", "hour"], ascending=[False, True, True]).head(n)
+@lru_cache(maxsize=2)
+def load_rule1(db_path=DEFAULT_DB):
+    """gu  : one row per room given up (kind, rebooked = someone else used the freed time)
+       res : one row per reservation (the denominator)
+       ended: bookings left early, with the check-out minute (also used by the team's rule comparison)"""
+    con = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
+    b = pd.read_sql("SELECT booking_id, room_id, date, start_time, end_time, start_hour, status_name, status_at, "
+                    "period_type FROM v_booking", con)
+    x = pd.read_sql("SELECT cancellation_id, room_id, date, start_time, end_time, start_hour, cancel_type, "
+                    "period_type FROM v_cancellation", con)
+    con.close()
+    for df in (b, x):
+        df["s"], df["e"] = _minutes(df.start_time), _minutes(df.end_time)
+        df["wd"] = pd.to_datetime(df.date).dt.dayofweek
+        df["hour"] = df.start_hour
+    other = b[["room_id", "date", "s", "e"]].rename(columns={"s": "bs", "e": "be"})
+
+    # cancellations (no-shows left out): used again if another booking overlaps the cancelled time
+    c = x[x.cancel_type != "no_show"].copy()
+    c["kind"] = c.cancel_type.map(CANCEL_KIND)
+    j = c.merge(other, on=["room_id", "date"])
+    c["rebooked"] = c.cancellation_id.isin(j[(j.bs < j.e) & (j.be > j.s)].cancellation_id)
+
+    # checked in, then left 15+ min early: used again if another booking starts after check-out, before the end
+    ended = b[b.status_name.isin(EARLY_END) & b.status_at.str[:10].eq(b.date)].copy()
+    ended["left"] = _minutes(ended.status_at.str[11:16])
+    ended = ended[ended.left <= ended.e - EARLY_MIN].copy()
+    ended["kind"] = ENDED
+    j = ended.merge(other, on=["room_id", "date"])
+    ended["rebooked"] = ended.booking_id.isin(j[(j.bs >= j.left) & (j.bs < j.e)].booking_id)
+
+    cols = ["date", "period_type", "wd", "hour", "kind", "rebooked"]
+    gu = pd.concat([c[cols], ended[cols]], ignore_index=True)
+    res = pd.concat([b[cols[:4]], x[cols[:4]]], ignore_index=True)
+    return {"gu": gu, "res": res, "ended": ended[["date", "period_type", "wd", "hour", "left", "e", "rebooked"]]}
 
 
-# ---------------------------------------------------------------- 2. STYLE
+def in_period(df, period):
+    if period in (None, "all"):
+        return df
+    return df[df.period_type.isin(EXAM)] if period == "exam" else df[df.period_type == period]
+
+
+def in_cell(df, cell):
+    """Only rows starting in the heatmap's clicked cell; all rows when nothing is clicked."""
+    return df[(df.wd == cell["wd"]) & (df.hour == cell["hour"])] if cell else df
+
+
+# ---------------------------------------------------------------- 2. STYLE (same as Ready's card)
+PURPLE, AMBER, AMBER_INK = "#6D2077", "#E39B2B", "#8A5300"
+GREY_SOLID, AMBER_LIGHT, GREY_LIGHT = "#A8A59B", "#F3D3A3", "#E4E2DB"
+INK, MUTED, HAIR = "#1a1a1a", "#666666", "#ebebeb"
 FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
-TEXT = "#191919"
-GREY_TEXT = "#666666"
-BAR = "#c4889d"          # muted dusty rose (low saturation)
+CARD = {"background": "white", "borderRadius": "14px", "padding": "18px 20px", "minWidth": 0,
+        "border": "1px solid #e7e5df"}
+KICKER = {"fontSize": "11px", "fontWeight": 600, "color": PURPLE, "letterSpacing": ".1em", "margin": "0 0 4px"}
+TITLE = {"fontSize": "18px", "margin": "0 0 2px", "fontWeight": 600}
+HERO = {"fontSize": "40px", "fontWeight": 600, "color": PURPLE, "lineHeight": 1}
+HERO_NOTE = {"fontSize": "14px", "color": MUTED, "marginLeft": "10px"}
+SMALL = {"fontSize": "12px", "color": MUTED}
+CAPTION = {"fontSize": "13px", "color": MUTED, "margin": "6px 0 0"}
 
 
 # ---------------------------------------------------------------- 3. CHART
-def make_figure(top, period="all"):
-    top = top.iloc[::-1]                         # largest at the top
-    fig = go.Figure(go.Bar(
-        y=top["label"], x=top["per_day"], orientation="h", marker_color=BAR,
-        customdata=top[["days", "empty"]],
-        text=[f"{v:.1f} rooms" for v in top["per_day"]],
-        textposition="outside", cliponaxis=False, textfont=dict(color=TEXT, size=12),
-        hovertemplate=(f"<b>%{{y}}</b>  ·  {PERIOD_NAMES[period]}<br><br>"
-                       "<b>%{x:.1f}</b> of 14 rooms booked but empty, per day<br>"
-                       "Total: %{customdata[1]:.0f} room-hours over %{customdata[0]} open days"
-                       "<extra></extra>")))
-    fig.update_layout(
-        height=420, bargap=0.3, margin=dict(l=10, r=70, t=10, b=10),
-        paper_bgcolor="white", plot_bgcolor="white", showlegend=False,
-        font=dict(family=FONT, color=TEXT, size=13),
-        xaxis=dict(title=dict(text="Rooms booked but empty (average per day)",
-                              font=dict(size=12, color=GREY_TEXT)),
-                   gridcolor="#ececec", rangemode="tozero", tickfont=dict(color=GREY_TEXT)),
-        yaxis=dict(title=None),
-        hoverlabel=dict(bgcolor="white", bordercolor="#c4889d", align="left",
-                        font=dict(family=FONT, size=14, color=TEXT)))
+def make_figure(gu, n):
+    """Each bar = share of all reservations, split: solid = room left empty, hatched = used again."""
+    agg = gu.groupby("kind").agg(k=("rebooked", "size"), reb=("rebooked", "sum")).reindex(GIVE_UP).fillna(0)
+    k, reb = agg.k, agg.reb
+    rule = [g in RULE_KINDS for g in GIVE_UP]
+    reused = [f"{r / t:.0%}" if t else "–" for r, t in zip(reb, k)]
+    cd = np.column_stack([k.astype(int), (k - reb).astype(int), reb.astype(int), reused,
+                          [f"{v:.1%}" for v in k / n]])
+    common = dict(y=GIVE_UP, orientation="h", width=0.62, customdata=cd, showlegend=False,
+                  marker_line=dict(color="white", width=2),
+                  hovertemplate=("<b>%{y}</b><br>%{customdata[0]:,} reservations (%{customdata[4]} of all)"
+                                 "<br>Left empty: %{customdata[1]:,} · used again by someone else: "
+                                 "%{customdata[2]:,} (%{customdata[3]})<extra></extra>"))
+    fig = go.Figure([
+        go.Bar(x=(k - reb) / n, marker_color=[AMBER if r else GREY_SOLID for r in rule], **common),
+        go.Bar(x=reb / n, marker_color=[AMBER_LIGHT if r else GREY_LIGHT for r in rule],
+               marker_pattern=dict(shape="/", fgcolor="white", size=6, solidity=0.25),
+               text=[f"{t:.1%} · {u} reused" if t else "" for t, u in zip(k / n, reused)],
+               textposition="outside", cliponaxis=False,
+               textfont=dict(color=[AMBER_INK if r else INK for r in rule], size=12), **common),
+    ])
+    top = float((k / n).max()) or 0.01
+    fig.update_layout(height=240, barmode="stack", barcornerradius=4, showlegend=False,
+                      margin=dict(l=8, r=8, t=4, b=36), font=dict(family=FONT, color=INK, size=13),
+                      paper_bgcolor="white", plot_bgcolor="white",
+                      hoverlabel=dict(bgcolor="white", bordercolor="#cccccc", font=dict(color=INK, size=13),
+                                      align="left"))
+    fig.update_yaxes(categoryorder="array", categoryarray=GIVE_UP[::-1], showgrid=False, ticks="", showline=False)
+    # leave room on the right of the longest bar for its label, so no label is cut off
+    fig.update_xaxes(range=[0, top * 1.75], tickformat=".0%", gridcolor=HAIR, showgrid=True, ticks="",
+                     showline=False, zeroline=False,
+                     title=dict(text="Share of all reservations", font=dict(size=12, color=MUTED)))
     return fig
 
 
-def headline(top, period):
-    first = top.iloc[0]
-    return (f"{PERIOD_NAMES[period]}: most rooms left empty at {first.label}, "
-            f"{first.per_day:.1f} of 14 rooms booked but unused per day.")
+def rule1_outputs(period, cell=None, db_path=DEFAULT_DB):
+    """figure, headline number, headline note, caption, 'which hours' line."""
+    d = load_rule1(db_path)
+    gu = in_cell(in_period(d["gu"], period), cell)
+    n = max(len(in_cell(in_period(d["res"], period), cell)), 1)
+    canc, early = gu[gu.kind != ENDED], gu[gu.kind == ENDED]
+    where = (f"Only {DAYS[cell['wd']]} {cell['hour']}:00 (clicked in the heatmap)" if cell
+             else f"All hours of {SHORT[period or 'all']} · click a heatmap cell to narrow")
+    caption = ("Share of all reservations · solid = the room stayed empty, light = someone else booked it again · "
+               "amber = a rule could apply"
+               + (f" · cancelled rooms were used again in {canc.rebooked.mean():.0%} of cases, rooms left early in "
+                  f"only {early.rebooked.mean():.0%}" if len(canc) and len(early) else ""))
+    return (make_figure(gu, n), f"{gu.kind.isin(RULE_KINDS).sum() / n:.0%}",
+            "were checked in, then ended 15+ min early", caption, where)
 
 
 # ---------------------------------------------------------------- 4. LAYOUT AND CALLBACK
+def _legend():
+    key = lambda bg: html.Span(style={"display": "inline-block", "width": "14px", "height": "10px",
+                                      "borderRadius": "2px", "background": bg, "margin": "0 5px 0 0",
+                                      "verticalAlign": "middle"})
+    hatch = f"repeating-linear-gradient(135deg, {GREY_LIGHT} 0 3px, #ffffff 3px 5px)"
+    return html.Div(style={**SMALL, "display": "flex", "gap": "16px", "margin": "0 0 2px"},
+                    children=[html.Span([key(GREY_SOLID), "Room left empty"]),
+                              html.Span([key(hatch), "Used again by someone else"])])
+
+
 def kelly_layout():
-    """Kelly's view as one block (no period dropdown: it uses the team's shared one)."""
-    return html.Div(id="kelly-view", style={"fontFamily": FONT, "color": TEXT}, children=[
-        html.H3(f"Booked but empty: the {TOP_N} worst time slots",
-                style={"margin": "0 0 4px", "fontSize": "22px", "fontWeight": 700}),
-        html.P("Rooms booked but nobody showed up, average per day (out of 14)",
-               style={"margin": "0 0 8px", "fontSize": "14px", "color": GREY_TEXT}),
-        html.P(id="kelly-headline", style={"margin": "0 0 4px", "fontSize": "15px"}),
-        dcc.Graph(id="kelly-top10", config={"displayModeBar": False}),
-        html.P("Synthetic data · bar = how many rooms, on average, were booked but left empty in "
-               "that hour each day · see the busy-time heatmap for how full each slot is",
-               style={"color": GREY_TEXT, "fontSize": "12px", "marginTop": "8px"}),
+    """Kelly's view as one card (no period dropdown: it uses the team's shared one)."""
+    return html.Section(id="kelly-view", style={**CARD, "fontFamily": FONT, "color": INK}, children=[
+        html.P("RULE 1 · CANCELLATION AND CHECK-OUT", style=KICKER),
+        html.H2("Why are booked rooms given up?", style=TITLE),
+        html.Div(id="kelly-where", style={**SMALL, "margin": "0 0 8px"}),
+        html.Div(style={"margin": "0 0 8px", "display": "flex", "alignItems": "baseline", "flexWrap": "wrap"},
+                 children=[html.Span(id="kelly-hero", style=HERO), html.Span(id="kelly-note", style=HERO_NOTE)]),
+        _legend(),
+        dcc.Graph(id="kelly-chart", config={"displayModeBar": False}),
+        html.P(id="kelly-cap", style=CAPTION),
     ])
 
 
-def register_kelly_callbacks(app, period_id="period", db_path=DEFAULT_DB):
-    """Connect Kelly's view to the shared period dropdown."""
-    df = load(db_path)
+def register_kelly_callbacks(app, period_id="period", db_path=DEFAULT_DB, cell_id=None):
+    """Connect Kelly's view to the shared period dropdown and, if given, the heatmap's clicked cell
+    (a dcc.Store holding {"wd": 0-6 Monday first, "hour": 8-21} or None)."""
+    outputs = [Output("kelly-chart", "figure"), Output("kelly-hero", "children"), Output("kelly-note", "children"),
+               Output("kelly-cap", "children"), Output("kelly-where", "children")]
+    inputs = [Input(period_id, "value")] + ([Input(cell_id, "data")] if cell_id else [])
 
-    @app.callback(
-        Output("kelly-top10", "figure"), Output("kelly-headline", "children"),
-        Input(period_id, "value"),
-    )
-    def update_kelly_view(period):
-        period = period or "all"
-        top = top_slots(df, period)
-        return make_figure(top, period), headline(top, period)
+    if not is_library_db(db_path):
+        @app.callback(*outputs, *inputs)
+        def kelly_needs_library_data(*_):
+            return ({}, "–", "", "This view needs the library data: the synthetic database has no cancellation "
+                    "or check-out times.", "")
+        return kelly_needs_library_data
+
+    @app.callback(*outputs, *inputs)
+    def update_kelly_view(period, cell=None):
+        return rule1_outputs(period, cell, db_path)
 
     return update_kelly_view
 
@@ -157,16 +223,13 @@ if __name__ == "__main__":
     from dash import Dash
 
     app = Dash(__name__)
-    app.title = "Team 05 - Kelly - Booked but empty"
+    app.title = "Team 05 - Kelly - Rooms given up"
     app.index_string = app.index_string.replace(
-        "</head>", "<style>body{margin:0;background:#f5f5f3}</style></head>")
-    app.layout = html.Div(style={"fontFamily": FONT, "maxWidth": "1100px", "margin": "0 auto",
+        "</head>", "<style>body{margin:0;background:#f4f3f0}</style></head>")
+    app.layout = html.Div(style={"fontFamily": FONT, "maxWidth": "640px", "margin": "0 auto",
                                  "padding": "32px 16px"}, children=[
-        html.Label("Period (stands in for the team's shared filter)",
-                   style={"display": "block", "fontWeight": 600, "fontSize": "13px",
-                          "color": GREY_TEXT, "marginBottom": "6px"}),
         dcc.Dropdown(id="period", value="final", clearable=False, searchable=False,
-                     options=[{"label": v, "value": k} for k, v in PERIOD_NAMES.items()],
+                     options=[{"label": v, "value": k} for k, v in SHORT.items()],
                      style={"width": "240px", "marginBottom": "20px"}),
         kelly_layout(),
     ])

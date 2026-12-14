@@ -11,3 +11,6 @@ venv/
 # Editor
 .vscode/
 .idea/
+
+# Real library data (confidential, never commit)
+data/private/

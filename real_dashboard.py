@@ -6,7 +6,7 @@ Decision : which booking rules should change, and in which periods?
 Layout   : header with the period filter -> 4 headline numbers
            -> CONTEXT  when are rooms busiest? (heatmap; hover = full days + no-shows; click = focus)
            -> RULE 1   rooms given up: Kelly's view (kelly_view.py), follows the clicked heatmap cell
-              RULE 2   renewals (do a few groups renew again and again?)
+              RULE 2   renewals: Michael's view (michael_view.py), follows the clicked heatmap cell
               RULE 3   weekly cap: Ready's view (ready_view.py), imported unchanged; its slider also drives COMPARE
            -> COMPARE  every rule on ONE unit: room-hours freed when all 14 rooms are taken
 Colours  : NTHU purple #6D2077 = booking data (heatmap, headline numbers) · amber #E39B2B = where a rule
@@ -19,7 +19,6 @@ Key definitions (all from data/private/team05_real.db, opened read-only)
                    from the start until the system cancels the booking.
 * Booking rate   : booked room-hours (booking rows, renewals included) / open room-hours.
 * Full half-hour : an open half-hour in which all 14 rooms were held at some point.
-* Group          : the same 3 registered card numbers (the data has no group id).
 * Weekly cap N   : a used booking is over the cap if, for any of its members, it is their (N+1)th or later
                    used booking that ISO week (Mon-Sun), in time order (same as Ready's view).
 
@@ -37,6 +36,7 @@ import plotly.graph_objects as go
 from dash import Dash, Input, Output, State, ctx, dcc, html
 
 from kelly_view import ENDED, kelly_layout, load_rule1, register_kelly_callbacks   # Rule 1: Kelly's view
+from michael_view import METHOD as RULE2_METHOD, michael_kpi, michael_layout, register_michael_callbacks  # Rule 2
 from ready_view import ready_layout, register_ready_callbacks     # Rule 3: Ready's view, unmodified
 
 DB = Path(__file__).resolve().parent / "data" / "private" / "team05_real.db"
@@ -91,7 +91,6 @@ def load():
     b["oe"] = np.where(b.est_original_end_time.notna(), _minutes(b.est_original_end_time.fillna("00:00")), b.e)
     b["wd"] = pd.to_datetime(b.date).dt.dayofweek
     b["used"] = b.outcome == "completed"
-    b["grp"] = b.booking_id.map(mem.groupby("booking_id").user_id.apply(lambda s: "|".join(sorted(s))))
 
     # weekly rank of USED bookings per member; a booking's rank = its members' max
     b["week"] = pd.to_datetime(b.date).dt.strftime("%G-W%V")
@@ -228,31 +227,6 @@ def heatmap(period, cell):
 RENEW_BINS = ["1", "2", "3", "4", "5", "6+"]
 
 
-def renewal_groups(period, cell=None):
-    """Renewals per group in the period; with a clicked cell, only the groups that renewed in that hour
-    (still counting all their renewals in the period, so a heavy renewer stays visible)."""
-    b = in_period(load()["b"], period)
-    r = b[b.renewed == 1].groupby("grp").size()
-    if cell:
-        r = r[r.index.isin(in_cell(b[b.renewed == 1], cell, hour="start_hour").grp)]
-    return r
-
-
-def renewal_chart(period, cell=None):
-    r = renewal_groups(period, cell)
-    counts = r.clip(upper=6).value_counts().reindex(range(1, 7), fill_value=0)
-    heavy = [i >= 3 for i in range(1, 7)]
-    fig = go.Figure(go.Bar(
-        x=RENEW_BINS, y=counts.values, marker_color=[AMBER if h else GREY for h in heavy], width=0.7,
-        text=[f"{v:,}" for v in counts.values], textposition="outside", cliponaxis=False,
-        textfont=dict(color=[AMBER_INK if h else INK for h in heavy]),
-        hovertemplate="%{y:,} groups renewed %{x} times<extra></extra>"))
-    fig = _base(fig, 262, margin=dict(l=8, r=8, t=16, b=36))
-    fig.update_xaxes(title=_axis_title("Renewals per group"), type="category")
-    fig.update_yaxes(title=_axis_title("Groups"), rangemode="tozero")
-    return fig
-
-
 RULES = {
     "cap": ("Weekly cap of {cap}", "used bookings over the cap that fall in full hours"),
     "early": ("Release rooms when groups leave early", "time after an early check-out, in full hours"),
@@ -287,11 +261,10 @@ def tiles(period):
     g, b, x = in_period(d["grid"], period), in_period(d["b"], period), in_period(d["x"], period)
     used = int(b.used.sum())
     not_in = int((x.cancel_type == "no_show").sum() + b.outcome.isin(["no_show", "not_checked_in"]).sum())
-    renewed = int(b[b.used].renewed.sum())
     return [
         ("Booking rate", f"{g.mins.sum() / max(len(g) * SLOT * ROOMS, 1):.0%}", "of open room-hours were booked"),
         ("No-show rate", f"{not_in / max(used + not_in, 1):.1%}", f"{not_in:,} of {used + not_in:,} bookings not checked in"),
-        ("Renewal rate", f"{renewed / max(used, 1):.0%}", f"{renewed:,} of {used:,} used bookings were renewed"),
+        michael_kpi(period, DB),                     # Rule 2's headline: average stay with a renewal beyond 2 h
         ("Every room taken", f"{g.full.mean():.1%}" if len(g) else "–",
          f"of open hours ({g.full.sum() * SLOT / 60:,.0f} h) had no free room"),
     ]
@@ -420,8 +393,7 @@ app.layout = html.Div(style={"fontFamily": FONT, "color": INK}, children=[
         html.Div(style={"display": "grid", "gap": "14px", "gridTemplateColumns": "repeat(auto-fit, minmax(440px, 1fr))",
                         "alignItems": "stretch"}, children=[
             kelly_layout(),
-            rule_card("RULE 2 · RENEWALS", "Do a few groups renew again and again?",
-                      ("r2-hero", "r2-note"), [dcc.Graph(id="r2", config=GRAPH)], "r2-cap"),
+            michael_layout(),
             ready_layout(),
         ]),
 
@@ -461,9 +433,7 @@ app.layout = html.Div(style={"fontFamily": FONT, "color": INK}, children=[
                 "more before the start, late = less than 30 min before. No-shows are not in this chart (they are in the "
                 "heatmap hover). 'Ended early' = checked out at least 15 min before the booked end. "
                 "'Used again' = another booking used that room in the freed time.",
-                "Rule 2: a group = the same 3 card numbers. Renewal = a booking extended with renewed_at; the original end "
-                "is estimated as the next half-hour after the renewal (renewals made before the start cannot be split "
-                "and are left out of the comparison).",
+                RULE2_METHOD,
                 "Rule 3 is Ready's view (ready_view.py): for each person and ISO week (Mon–Sun), completed bookings in "
                 "time order; a booking is over the cap if it is any member's (cap+1)th or later. Its slider also sets "
                 "the weekly cap in the comparison below, which uses the same definition.",
@@ -499,23 +469,6 @@ def update_period(period):
     return [subtitle(period)] + [v for tl in tiles(period) for v in tl] + [f"{top.rate:.0%}", ctx_note]
 
 
-@app.callback(Output("r2", "figure"), Output("r2-hero", "children"), Output("r2-note", "children"),
-              Output("r2-cap", "children"), Output("r2-where", "children"),
-              Input("period", "value"), Input("cell", "data"))
-def update_rule2(period, cell):
-    """Rule 2 follows the heatmap: a clicked cell keeps only the groups that renewed in that hour."""
-    where = (f"Only {DAYS[cell['wd']]} {cell['hour']}:00 (clicked in the heatmap)" if cell
-             else f"All hours of {SHORT[period]} · click a heatmap cell to narrow")
-    r = renewal_groups(period, cell)
-    heavy = r[r >= 3]
-    r2_cap = (f"Groups (same 3 members) by renewals in {SHORT[period]}"
-              + (" · only groups that renewed at this hour, counting all their renewals" if cell else "")
-              + f" · amber = 3 or more · {int(r.sum()):,} renewals in all")
-
-    return (renewal_chart(period, cell), f"{heavy.sum() / max(r.sum(), 1):.0%}",
-            f"of renewals came from {len(heavy):,} group{'' if len(heavy) == 1 else 's'}", r2_cap, where)
-
-
 @app.callback(Output("heat", "figure"), Input("period", "value"), Input("cell", "data"))
 def update_heat(period, cell):
     return heatmap(period, cell)
@@ -534,6 +487,7 @@ def update_compare(period, cap, cell):
 
 
 register_kelly_callbacks(app, period_id="period", db_path=DB, cell_id="cell")
+register_michael_callbacks(app, period_id="period", db_path=DB, cell_id="cell")
 register_ready_callbacks(app, period_id="period", db_path=DB)
 
 if __name__ == "__main__":

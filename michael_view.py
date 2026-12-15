@@ -1,376 +1,346 @@
 """
-Team 05 dashboard - Michael's view: renewal rate by day of week, time of day or academic period
+Team 05 dashboard - Rule 2, Michael's view: how long do students stay when they renew?
 
-Question : When do groups renew a discussion room?
-Metric   : renewal rate = renewed original bookings / checked-in original bookings, by room size
-Chart    : grouped bar chart; "Compare by" picks the x-axis (day of week, time of day, academic period)
-Filters  : academic period - uses the team's shared period dropdown (linked with Ivy's heatmap);
-           Days and Start time - this view's own dropdowns
-Data     : team05.db, Ready's synthetic data v1.2 (SYNTHETIC until the library data arrives)
+Question : A booking is up to 2 hours and can be renewed once, for up to 2 more hours (4 hours in total).
+           When a group needs more than 2 hours, how long do they really use the room, and how often?
+Counted  : renewals whose total booked time (first booking + renewal) is MORE than 2 hours, whatever the
+           length of the first booking. A 30-min booking renewed for 30 min (1 h in total) is left out:
+           it never reached the 2-hour limit.
+Metric   : time used = check-out time - booked start time (average)
+Chart    : renewals by time used (horizontal bars, same form as Rule 1)
+Switch   : This period (chart) / All periods (table), in the same space, so the card keeps its height.
+           The table shows renewals per OPEN DAY, not a rate: breaks have the highest renewal rate, partly because
+           so few bookings are made, but per open day they have the fewest renewals (midterms have 8 closed days).
+Filters  : academic period - the team's shared dropdown; time slot - the heatmap's clicked cell (optional)
+Colours  : NTHU purple #6D2077 = booking data, grey #D3D1C7 = other (team design)
+Data     : team05_real.db (REAL, de-identified library data: keep it out of the public repo).
+           Also runs on the synthetic data/team05.db, so app.py works without the real data.
 
 ---------------------------------------------------------------------------------------------
-整合說明（給負責總 dashboard 的組員）
+整合說明（給負責總 dashboard 的組員）：接法和 Kelly 的 Rule 1 一樣
 ---------------------------------------------------------------------------------------------
-    from michael_view import michael_layout, register_michael_callbacks        # 1. 匯入
+    from michael_view import michael_layout, register_michael_callbacks, michael_kpi
 
-    app.layout = html.Div([
-        dcc.Dropdown(id="period", value="all", options=[...]),                  # 全組共用的期間選單
-        ...,
-        michael_layout(),                                                       # 2. 放進版面
-        ...,
-    ])
-    register_michael_callbacks(app, period_id="period", db_path="team05.db")   # 3. 接上 callback
+    michael_layout()                                                       # 1. Rule 2 卡片
+    register_michael_callbacks(app, period_id="period", db_path=DB,        # 2. 接期間選單和熱力圖
+                               cell_id="cell")                             #    cell_id 可以不給
+    title, value, note = michael_kpi("final", DB)                          # 3. 左邊 KPI 卡的三行字
+        -> ("Average stay with renewal", "2 h 42 min", "216 renewals beyond 2 h")
 
-* period_id：全組共用期間選單的 id。值必須是 "all" 或 AcademicCalendar 的 period_type
-  （regular、midterm、final、winter_break、summer_break）。
-* db_path：team05.db 的路徑（預設是這個檔案旁邊的 data/team05.db）。
-* 這個 view 的元件 id 都以 "michael-" 開頭，不會跟其他人撞名；沒有自己的期間選單。
-* Compare by = Academic period 時，x 軸仍顯示全部期間，共用選單選中的期間全彩、其他變淡。
+* period_id：全組共用期間選單的 id，值是 period_type 的五個值（"all" 也可以）。
+* cell_id  ：熱力圖點選的格子，dcc.Store，值 {"wd": 0-6（星期一 = 0）, "hour": 8-21}，沒點時 None。
+             和 Rule 1 一樣，只留「在那個小時開始」的預約。
+* 元件 id 都以 "michael-" 開頭，沒有自己的期間選單，也沒有自己的熱力圖按鈕。
+* METHOD：放進總 dashboard「Definitions & data notes」的說明文字（卡片上不放）。
 
-單獨測試：python michael_view.py -> http://127.0.0.1:8050（會附一個臨時的期間選單）
-需要套件：pip install dash plotly pandas
-(The earlier stand-alone version, with its own Period dropdown, is kept as michael_renewal_rate.py.)
+單獨測試：python michael_view.py -> http://127.0.0.1:8050
+驗證數字：python check_michael_view.py（從圖書館原始 csv 重新計算）
+
+Acknowledgement: drafted with help from Claude (AI); I have run, checked and can modify the code.
 """
 import sqlite3
+from functools import lru_cache
 from pathlib import Path
 
 import pandas as pd
 import plotly.graph_objects as go
-from dash import Input, Output, dash_table, dcc, html
+from dash import Input, Output, dcc, html
 
-DEFAULT_DB = Path(__file__).parent / "data" / "team05.db"
-RULES_URL = "https://www.lib.nthu.edu.tw/use/policies/policy18.html"
+HERE = Path(__file__).resolve().parent
+DEFAULT_DB = next((p for p in (HERE / "data" / "private" / "team05_real.db", HERE / "data" / "team05_real.db",
+                               HERE / "team05_real.db") if p.is_file()), HERE / "data" / "team05.db")
 
 # ---------------------------------------------------------------------------
-# 1. Data. SQL: one row per ORIGINAL checked-in booking with a 0/1 "renewed" flag
-#    (LEFT JOIN keeps never-renewed bookings; renewed_from is UNIQUE, so no duplicates).
-#    Opening hours are read too, to tell "library closed" from "no bookings".
+# 1. Data (SQL). One row per booking that was checked in (= used).
+#    status_at means different things for different statuses (checked against the data):
+#      4 提早離開, 8 提早結束 -> the moment the group CHECKED OUT -> time used is known
+#      2 預約簽到             -> the moment the group CHECKED IN  -> nobody checked out, time used unknown
+#    end_time is the final end, after the renewal, so end - start = total booked time.
 # ---------------------------------------------------------------------------
 SQL = """
-SELECT b0.booking_id, b0.date, b0.start_time, r.capacity, c.period_type,
-       (b1.booking_id IS NOT NULL) AS renewed
-FROM Booking AS b0
-JOIN Room             AS r  ON r.room_id = b0.room_id
-JOIN AcademicCalendar AS c  ON c.date    = b0.date
-LEFT JOIN Booking     AS b1 ON b1.renewed_from = b0.booking_id
-WHERE b0.renewed_from IS NULL AND b0.status = 'completed'
+SELECT b.date, b.start_time, b.end_time, c.period_type,
+       b.renewed_at IS NOT NULL                              AS renewed,
+       CASE WHEN b.status_code IN (4, 8) THEN b.status_at END AS left_at
+FROM booking AS b
+JOIN booking_status    AS s ON s.status_code = b.status_code
+JOIN academic_calendar AS c ON c.date        = b.date
+WHERE s.outcome = 'completed'
 """
-CALENDAR_SQL = "SELECT date, period_type, open_time, close_time FROM AcademicCalendar"
+# Synthetic team05.db: a renewal is its own row, and there is no check-out time, so the booked end is used.
+SQL_SYNTHETIC = """
+SELECT o.date, o.start_time, coalesce(r.end_time, o.end_time) AS end_time, c.period_type,
+       r.booking_id IS NOT NULL AS renewed,
+       o.date || ' ' || coalesce(r.end_time, o.end_time) AS left_at
+FROM Booking AS o
+LEFT JOIN Booking     AS r ON r.renewed_from = o.booking_id AND r.status = 'completed'
+JOIN AcademicCalendar AS c ON c.date = o.date
+WHERE o.renewed_from IS NULL AND o.status = 'completed'
+"""
 
-PERIODS = {"regular": "Regular weeks", "midterm": "Midterm period", "final": "Final exam period",
-           "winter_break": "Winter break", "summer_break": "Summer break"}
+PERIODS = {"regular": "Regular weeks", "midterm": "Midterms", "final": "Final exams",
+           "winter_break": "Winter break", "summer_break": "Summer break"}      # same names as the team header
 PERIOD_LABELS = {"all": "All periods", **PERIODS}
-DAYS_X = {0: "Mon", 1: "Tue", 2: "Wed", 3: "Thu", 4: "Fri", 5: "Sat", 6: "Sun"}
-SLOTS_X = {h: f"{h:02d}–{h + 1:02d}" for h in range(8, 22)}       # 1-hour slots, same as Kelly / Ivy
-for h in (20, 21):
-    SLOTS_X[h] += "*"                                                # footnote: closes at 22:00
-DAY_FILTER = {"all": "All days", "weekday": "Mon–Fri", "weekend": "Sat–Sun"}
-TIME_FILTER = {"all": "Any time", "morning": "Morning 08–12",
-               "afternoon": "Afternoon 12–18", "evening": "Evening 18–22"}
-TIME_BANDS = {"all": (8, 21), "morning": (8, 11), "afternoon": (12, 17), "evening": (18, 21)}
-COMPARE = {   # x-axis choice -> (booking column, categories, axis title, chart-title phrase)
-    "day": ("weekday", DAYS_X, "Day of week", "day of week"),
-    "time": ("slot", SLOTS_X, "Booking start time", "booking start time"),
-    "period": ("period_type", PERIODS, "Academic period", "academic period"),
-}
-ROOMS = {6: "6-person rooms", 8: "8-person rooms"}
-COLORS = {6: "#257de0", 8: "#f47230"}
-MIN_N = 30
-FONT = "system-ui, 'Segoe UI', 'Microsoft JhengHei', sans-serif"
-INK, MUTED = "#1f2328", "#57606a"
+DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+LIMIT, FULL = 120, 240                       # minutes: one booking is up to 2 h; with one renewal up to 4 h
+BINS = [("Left before 2 h", 0, 120), ("2–2.5 h", 120, 150), ("2.5–3 h", 150, 180),
+        ("3–3.5 h", 180, 210), ("3.5–4 h", 210, 241)]       # from (included) - to (not included), minutes
+NO_CHECKOUT = "No check-out"
+CHART_H = 212                                # px; the chart and the table use the same space
 
 
+@lru_cache(maxsize=4)
 def load(db_path=DEFAULT_DB):
-    """Bookings (one row per checked-in original booking) and the calendar with opening minutes."""
-    with sqlite3.connect(db_path) as conn:
-        df = pd.read_sql_query(SQL, conn)
-        cal = pd.read_sql_query(CALENDAR_SQL, conn)
-    df["hour"] = df["start_time"].str[:2].astype(int)
-    df["slot"] = df["hour"]
-    df["weekday"] = pd.to_datetime(df["date"]).dt.dayofweek          # Monday = 0
-    cal["weekday"] = pd.to_datetime(cal["date"]).dt.dayofweek
-    to_min = lambda s: s.str[:2].astype(float) * 60 + s.str[3:5].astype(float)
-    cal["open_min"], cal["close_min"] = to_min(cal["open_time"]), to_min(cal["close_time"])
-    return df, cal
+    """Used (checked-in) bookings: renewed?, total booked minutes, minutes used (if checked out), weekday, hour."""
+    with sqlite3.connect(db_path) as con:
+        real = con.execute("SELECT 1 FROM sqlite_master WHERE name = 'booking_status'").fetchone()
+        df = pd.read_sql_query(SQL if real else SQL_SYNTHETIC, con)
+    start = pd.to_datetime(df["date"] + " " + df["start_time"])
+    end = pd.to_datetime(df["date"] + " " + df["end_time"])
+    left = pd.to_datetime(df["left_at"])
+    # A check-out can be recorded up to ~15-25 min after the booked end. Count only up to the booked end,
+    # so that nobody is shown with more than the 4 hours the rules allow. No check-out -> stays empty.
+    left = left.where(left.isna() | (left <= end), end)
+    df["renewed"] = df["renewed"].astype(bool)
+    df["booked"] = (end - start).dt.total_seconds() / 60
+    df["used"] = (left - start).dt.total_seconds() / 60
+    df["long"] = df["renewed"] & (df["booked"] > LIMIT)  # the renewals this view counts
+    df["wd"] = start.dt.dayofweek                        # Monday = 0, same as the team's heatmap
+    df["hour"] = start.dt.hour
+    return df
+
+
+@lru_cache(maxsize=4)
+def open_days(db_path=DEFAULT_DB):
+    """Days the library was open, per period (closed days have no opening time). Same table in both databases."""
+    with sqlite3.connect(db_path) as con:
+        real = con.execute("SELECT 1 FROM sqlite_master WHERE name = 'booking_status'").fetchone()
+        rows = con.execute(f"SELECT period_type, COUNT(*) FROM {'academic_calendar' if real else 'AcademicCalendar'} "
+                           "WHERE open_time IS NOT NULL AND open_time <> '' GROUP BY period_type").fetchall()
+    return dict(rows)
+
+
+@lru_cache(maxsize=4)
+def opening_hours(db_path=DEFAULT_DB):
+    """{(period, weekday 0 = Monday): (earliest opening, latest closing)} in minutes after midnight."""
+    with sqlite3.connect(db_path) as con:
+        real = con.execute("SELECT 1 FROM sqlite_master WHERE name = 'booking_status'").fetchone()
+        rows = con.execute(f"SELECT period_type, (CAST(strftime('%w', date) AS INTEGER) + 6) % 7, "
+                           "MIN(open_time), MAX(close_time) "
+                           f"FROM {'academic_calendar' if real else 'AcademicCalendar'} "
+                           "WHERE open_time IS NOT NULL AND open_time <> '' GROUP BY 1, 2").fetchall()
+    mins = lambda hhmm: int(hhmm[:2]) * 60 + int(hhmm[3:5])
+    return {(p, wd): (mins(o), mins(c)) for p, wd, o, c in rows}
+
+
+def empty_reason(period, cell, hours):
+    """Why there is nothing to show. Near closing time a renewal beyond 2 h cannot fit: bookings come in
+    30-min units, so 'more than 2 h' means at least 2 h 30 min from the start."""
+    if not cell:
+        return "No renewals beyond 2 h in this period"
+    times = [v for (p, wd), v in hours.items() if wd == cell["wd"] and period in (None, "all", p)]
+    start = cell["hour"] * 60
+    if not times or start < min(o for o, _ in times) or start >= max(c for _, c in times):
+        return "The library is closed at this hour"
+    close = max(c for _, c in times)
+    if start + LIMIT + 30 > close:
+        return (f"A booking that starts at {cell['hour']}:00 cannot go beyond 2 h:<br>"
+                f"the library closes at {close // 60}:{close % 60:02d}")
+    return "No renewals beyond 2 h at this hour"
 
 
 # ---------------------------------------------------------------------------
 # 2. Calculations (pandas)
 # ---------------------------------------------------------------------------
-def filter_bookings(df, compare, period, days, time):
-    """Apply the filters that are NOT on the x-axis. period comes from the shared dropdown."""
-    if compare != "period" and period != "all":
+def summarise(df, period, cell=None):
+    """All numbers for one period (and the heatmap's clicked cell, if any)."""
+    if period not in (None, "all"):
         df = df[df["period_type"] == period]
-    if compare != "day" and days != "all":
-        df = df[df["weekday"] <= 4] if days == "weekday" else df[df["weekday"] >= 5]
-    if compare != "time" and time != "all":
-        df = df[df["hour"].between(*TIME_BANDS[time])]
-    return df
+    if cell:                                             # bookings that started in that hour (same as Rule 1)
+        df = df[(df["wd"] == cell["wd"]) & (df["hour"] == cell["hour"])]
+    long = df[df["long"]]
+    used = long["used"].dropna()
+    return {"renewed": len(long), "bookings": len(df),
+            "rate": len(long) / len(df) * 100 if len(df) else None,
+            "known": len(used), "mean": used.mean() if len(used) else None,
+            "counts": [int(((used >= lo) & (used < hi)).sum()) for _, lo, hi in BINS]}
 
 
-def library_open(cal, compare, x, period, days, time):
-    """Is the library open on at least one day and start hour this bar covers (30-min minimum)?"""
-    p = x if compare == "period" else period
-    if p != "all":
-        cal = cal[cal["period_type"] == p]
-    if compare == "day":
-        cal = cal[cal["weekday"] == x]
-    elif days != "all":
-        cal = cal[cal["weekday"] <= 4] if days == "weekday" else cal[cal["weekday"] >= 5]
-    lo, hi = (x, x) if compare == "time" else TIME_BANDS[time]
-    return any(((cal["open_min"] <= h * 60) & (cal["close_min"] >= h * 60 + 30)).any()
-               for h in range(lo, hi + 1))
+def hm(minutes):
+    """161.6 -> '2 h 42 min'"""
+    if minutes is None or pd.isna(minutes):
+        return "–"
+    m = int(round(minutes))
+    return f"{m // 60} h {m % 60:02d} min"
 
 
-def rates(df, cal, compare, period="all", days="all", time="all"):
-    """One row per x category x room size: checked_in, renewed, rate (%), closed flag."""
-    col, cats, *_ = COMPARE[compare]
-    full = pd.MultiIndex.from_product([list(cats), list(ROOMS)], names=["x", "capacity"])
-    out = (df.groupby([col, "capacity"])["renewed"]
-             .agg(checked_in="size", renewed="sum")
-             .rename_axis(["x", "capacity"])
-             .reindex(full, fill_value=0)
-             .reset_index())
-    out["rate"] = (out["renewed"] / out["checked_in"] * 100).where(out["checked_in"] > 0)
-    out["label"] = out["x"].map(cats)
-    is_open = {x: library_open(cal, compare, x, period, days, time) for x in cats}
-    out["closed"] = (out["checked_in"] == 0) & ~out["x"].map(is_open)
-    return out
+def plural(n, word):
+    return f"{n:,} {word}{'' if n == 1 else 's'}"
 
 
-def bar_label(row, short=False):
-    """Text on top of a bar. short=True (14 hourly slots, 28 bars): whole percent, so labels don't overlap."""
-    if row.checked_in == 0:
-        return "closed" if row.closed else ("none" if short else "no bookings")
-    if row.checked_in < MIN_N:
-        return "few" if short else "too few"
-    return f"{row.rate:.0f}%" if short else f"{row.rate:.1f}%"
-
-
-def hover(row):
-    if row.checked_in == 0:
-        return "Library closed at this time" if row.closed else "No bookings"
-    s = f"Renewal rate: {row.rate:.1f}%<br>Renewed / checked-in: {int(row.renewed):,} / {int(row.checked_in):,}"
-    return s + ("<br>Too few bookings to judge" if row.checked_in < MIN_N else "")
+def michael_kpi(period, db_path=DEFAULT_DB):
+    """(title, value, note) for the KPI card on the left of the heatmap."""
+    s = summarise(load(db_path), period)
+    return "Average stay with renewal", hm(s["mean"]), f"{plural(s['renewed'], 'renewal')} beyond 2 h"
 
 
 # ---------------------------------------------------------------------------
-# 3. Chart and the text around it
+# 3. Chart, texts and table
 # ---------------------------------------------------------------------------
-def build_figure(r, compare, subtitle="", highlight="all"):
-    """highlight: the shared period. When the x-axis is the period, other periods are faded."""
-    _, _, axis_title, phrase = COMPARE[compare]
+PURPLE, GREY, INK, MUTED = "#6D2077", "#D3D1C7", "#1a1a1a", "#666666"
+FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"   # same as the team
+
+
+def build_chart(s, reason="No renewals beyond 2 h here"):
+    """Renewals by time used. The bars add up to all the renewals counted."""
     fig = go.Figure()
-    short = compare == "time"                                    # 28 narrow bars
-    for cap in ROOMS:
-        part = r[r["capacity"] == cap]
-        opacity = [0.35 if n < MIN_N else 1 for n in part["checked_in"]]
-        if compare == "period" and highlight != "all":
-            opacity = [o if x == highlight else 0.25 for o, x in zip(opacity, part["x"])]
-        fig.add_bar(
-            name=ROOMS[cap], x=part["label"], y=part["rate"].fillna(0),
-            marker=dict(color=COLORS[cap], cornerradius=4, opacity=opacity),
-            text=[bar_label(row, short) for row in part.itertuples()],
-            textposition="outside", textfont=dict(color=INK, size=12 if short else 13), cliponaxis=False,
-            hovertext=[hover(row) for row in part.itertuples()], hoverinfo="text",
-        )
-    for i, lab in enumerate(dict.fromkeys(r["label"])):          # closed for both room sizes
-        if r.loc[r["label"] == lab, "closed"].all():
-            fig.add_vrect(x0=i - 0.45, x1=i + 0.45, fillcolor="#eef0f3", line_width=0, layer="below",
-                          annotation_text="Closed", annotation_position="bottom",
-                          annotation_font=dict(size=13, color=MUTED), annotation_yshift=24)
-            for tr in fig.data:
-                tr.text = tuple("" if k == i else t for k, t in enumerate(tr.text))
-    top = r["rate"].max()
-    fig.update_layout(
-        font=dict(family=FONT, size=14, color=INK),
-        title=dict(text=f"<b>Renewal rate by {phrase}</b><br><span style='font-size:13px;color:{MUTED}'>"
-                        f"{subtitle}Hover over a bar for exact numbers</span>",
-                   x=0, xanchor="left", y=0.97, yanchor="top", font=dict(size=17)),
-        barmode="group", bargap=0.18 if short else 0.28, bargroupgap=0.08, template="plotly_white", height=460,
-        margin=dict(l=64, r=12, t=96, b=56),
-        yaxis=dict(title=dict(text="Renewal rate (%)", font=dict(size=14, color=MUTED)), ticksuffix="%",
-                   gridcolor="#eceff2", tickfont=dict(size=13, color=MUTED), zeroline=False,
-                   range=[0, (top if pd.notna(top) else 10) * 1.18]),
-        xaxis=dict(title=dict(text=axis_title, font=dict(size=14, color=MUTED)),
-                   tickfont=dict(size=14, color=INK)),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1, title="",
-                    font=dict(size=13)),
-        hoverlabel=dict(bgcolor="white", font=dict(family=FONT, size=14)),
-    )
-    return fig
+    fig.update_layout(height=CHART_H, showlegend=False, plot_bgcolor="#ffffff", paper_bgcolor="#ffffff", bargap=0.35,
+                      font=dict(family=FONT, size=12, color=MUTED), margin=dict(l=10, r=10, t=6, b=36),
+                      hoverlabel=dict(bgcolor="white", font=dict(family=FONT, size=13, color=INK)))
+    if not s["renewed"]:
+        fig.add_annotation(text=reason, showarrow=False, x=0.5, y=0.5, xref="paper",
+                           yref="paper", font=dict(size=14))
+        return fig.update_xaxes(visible=False).update_yaxes(visible=False)
+    names, counts = [b[0] for b in BINS] + [NO_CHECKOUT], s["counts"] + [s["renewed"] - s["known"]]
+    share = [c / s["renewed"] * 100 for c in counts]
+    hover = {BINS[0][0]: "Booked more than 2 h, but left before 2 h", NO_CHECKOUT: "Nobody checked out: time used unknown"}
+    fig.add_trace(go.Bar(
+        x=counts, y=names, orientation="h",
+        marker=dict(color=[PURPLE] * len(BINS) + [GREY], cornerradius=3),
+        text=[f"<b>{c:,}</b> · {p:.0f}%" for c, p in zip(counts, share)],
+        textposition="outside", textfont=dict(size=12, color=INK), cliponaxis=False, hoverinfo="text",
+        hovertext=[f"<b>{hover.get(n, 'Used the room ' + n)}</b><br>{c:,} of {s['renewed']:,} renewals ({p:.1f}%)"
+                   for n, c, p in zip(names, counts, share)]))
+    fig.update_xaxes(title=dict(text="Renewals", font=dict(size=12)), gridcolor="#eeeeee", zeroline=False,
+                     tickformat=",", range=[0, max(counts) * 1.28], nticks=5,
+                     **({"dtick": 1} if max(counts) < 5 else {}))
+    return fig.update_yaxes(categoryorder="array", categoryarray=names[::-1], showgrid=False, automargin=True,
+                            ticksuffix="  ")
 
 
-def subtitle(compare, period, days, time):
-    parts = []
-    if compare == "period":
-        if period != "all":
-            parts.append(f"{PERIODS[period]} highlighted (team period filter)")
-    else:
-        parts.append(PERIOD_LABELS[period])
-    if compare != "day":
-        parts.append(DAY_FILTER[days])
-    if compare != "time":
-        parts.append(TIME_FILTER[time])
-    return "".join(p + " · " for p in parts)
+def texts(s, period, cell):
+    """All text on the card that changes with the filters."""
+    name = PERIOD_LABELS[period or "all"]
+    where = (f"{name} · only {DAYS[cell['wd']]} {cell['hour']}:00 (clicked in the heatmap)" if cell
+             else f"{name} · all hours · click a heatmap cell to narrow")
+    return {"where": where, "hero": hm(s["mean"]),
+            "note": f"average time used · {plural(s['renewed'], 'renewal')} beyond 2 h",
+            "cap": CAPTION_TEXT}
 
 
-def extremes(r):
-    per = r.groupby("label", sort=False)[["renewed", "checked_in"]].sum()
-    per = per[per["checked_in"] >= MIN_N]
-    if len(per) < 2:
-        return "Too few bookings to compare. Choose a wider filter."
-    rate = per["renewed"] / per["checked_in"] * 100
-    return [html.B("Lowest: "), f"{rate.idxmin()} {rate.min():.1f}%", html.Span("   ·   "),
-            html.B("Highest: "), f"{rate.idxmax()} {rate.max():.1f}%",
-            html.Span("  (both room sizes combined)", style={"color": MUTED})]
+CAPTION_TEXT = [
+    "Renewals with more than 2 h booked in total (first booking + renewal) · time used = check-out − start, up to 4 h",
+    html.Br(), html.B("Left before 2 h"), " = booked more than 2 h but checked out within 2 h · ",
+    html.B("No check-out"), " = never checked out, so time used is unknown and left out of the average"]
 
 
-def notes(r, compare):
-    out = []
-    if compare == "time":
-        out.append("* The library closes at 22:00 (earlier at weekends and in breaks), so bookings "
-                   "starting at 20:00 or later have little time left to renew.")
-    if r["closed"].any():
-        out.append("Closed: the library is not open at this time (weekends open 10:00–18:00 in breaks "
-                   "and on Saturdays; breaks close at 20:00 on weekdays).")
-    if ((r["checked_in"] > 0) & (r["checked_in"] < MIN_N)).any():
-        out.append(f"Faded bars{' (few)' if compare == 'time' else ''}: fewer than {MIN_N} bookings, too few to judge.")
-    return [html.Li(n) for n in out]
-
-
-def table_rows(r):
+def table_rows(df, days, cell=None):
+    """One row per period: open days, renewals beyond 2 h, renewals per open day, average time used.
+    Per day is left out ('–') for a heatmap cell: a few renewals spread over many days give tiny, unstable numbers."""
     rows = []
-    for label, part in r.groupby("label", sort=False):
-        row = {"x": label}
-        for cap in ROOMS:
-            p = part[part["capacity"] == cap].iloc[0]
-            row[f"r{cap}"] = bar_label(p) if p.checked_in < MIN_N else f"{p.rate:.1f}%"
-            row[f"n{cap}"] = f"{int(p.renewed):,} / {int(p.checked_in):,}"
-        rows.append(row)
+    for p, name in PERIODS.items():
+        s, d = summarise(df, p, cell), days.get(p, 0)
+        rows.append({"key": p, "period": name, "days": f"{d:,}", "count": f"{s['renewed']:,}",
+                     "per_day": "–" if cell or not d else f"{s['renewed'] / d:.1f}", "mean": hm(s["mean"])})
     return rows
 
 
-def build_view(df, cal, compare, period, days, time):
-    """Everything the callback returns, for one combination of controls."""
-    r = rates(filter_bookings(df, compare, period, days, time), cal, compare, period, days, time)
-    fig = build_figure(r, compare, subtitle(compare, period, days, time), highlight=period)
-    return fig, extremes(r), notes(r, compare), table_rows(r)
-
+# For the team's "Definitions & data notes" section (not shown on the card)
+METHOD = ("Rule 2 is Michael's view (michael_view.py): it counts renewals whose total booked time (first booking + "
+          "renewal) is more than 2 hours, whatever the length of the first booking; a 30-min booking renewed for "
+          "30 min is left out. Per day = these renewals ÷ days the library was open in the period (midterms have "
+          "34, finals 42, because of holidays); it is not shown for a single heatmap cell. Time used = check-out time − booked start, "
+          "counted up to the booked end (4 h at most); renewals without a check-out (status 'checked in') are counted "
+          "but left out of the average. 'Left before 2 h' = booked more than 2 h in total but checked out within 2 h.")
 
 # ---------------------------------------------------------------------------
-# 4. Layout and callbacks (what the team dashboard imports)
+# 4. Layout and callbacks (what the team dashboard imports). Type scale = Kelly's and Ready's cards.
 # ---------------------------------------------------------------------------
-LABEL = {"fontWeight": 600, "fontSize": "14px", "display": "block", "marginBottom": "6px", "color": INK}
-SECTION = {"fontSize": "17px", "fontWeight": 600, "margin": "28px 0 8px"}
-SHOW, HIDE = {"flex": "1", "minWidth": "180px"}, {"display": "none"}
+CARD = {"background": "white", "borderRadius": "14px", "padding": "18px 20px", "minWidth": 0,
+        "border": "1px solid #e7e5df", "fontFamily": FONT, "color": INK}
+KICKER = {"fontSize": "11px", "fontWeight": 600, "color": PURPLE, "letterSpacing": ".1em", "margin": "0 0 4px"}
+TITLE = {"fontSize": "18px", "margin": "0 0 2px", "fontWeight": 600}
+HERO = {"fontSize": "40px", "fontWeight": 600, "color": PURPLE, "lineHeight": 1}
+HERO_NOTE = {"fontSize": "14px", "color": MUTED, "marginLeft": "10px"}
+SMALL = {"fontSize": "12px", "color": MUTED}
+CAPTION = {"fontSize": "13px", "color": MUTED, "margin": "6px 0 0"}
+PANE = {"gridArea": "1 / 1", "minWidth": 0}            # chart and table share one grid cell
+HIDDEN = {"visibility": "hidden"}                      # hidden but keeps its space: the card never changes height
+TABS = {"chart": "This period", "table": "All periods"}
+CELL = {"padding": "6px 8px 6px 0", "borderBottom": "1px solid #eeeeee", "textAlign": "left", "whiteSpace": "nowrap"}
 
 
-def _filter_box(name, label, options):
-    return html.Div(id=f"michael-{name}-box", style=SHOW, children=[
-        html.Label(label, htmlFor=f"michael-{name}", style=LABEL),
-        dcc.Dropdown(id=f"michael-{name}", value="all", clearable=False, style={"fontSize": "15px"},
-                     options=[{"label": v, "value": k} for k, v in options.items()]),
-    ])
+TABLE_COLS = [("period", "Period"), ("days", "Open days"), ("count", "Renewals"), ("per_day", "Per day"),
+              ("mean", "Average time")]
+
+
+def build_table(rows, chosen):
+    """Every period at once; the selected period is bold and purple."""
+    def row(r):
+        on = chosen in (None, "all", r["key"])
+        style = CELL | {"fontWeight": 600 if on else 400, "color": PURPLE if on and chosen not in (None, "all") else INK}
+        return html.Tr([html.Td(r[k], style=style) for k, _ in TABLE_COLS])
+    head = [html.Th(t, style=CELL | {"color": MUTED, "fontWeight": 500}) for _, t in TABLE_COLS]
+    return html.Table([html.Thead(html.Tr(head)), html.Tbody([row(r) for r in rows])],
+                      style={"width": "100%", "borderCollapse": "collapse", "fontSize": "13px"})
 
 
 def michael_layout():
-    """Michael's view as one block (no period dropdown: it uses the team's shared one)."""
-    return html.Div(id="michael-view", style={"fontFamily": FONT, "fontSize": "16px", "lineHeight": "1.5",
-                                              "color": INK}, children=[
-        html.H3("When do groups renew a discussion room?",
-                style={"fontSize": "22px", "fontWeight": 700, "margin": "0 0 12px"}),
-        html.Div(style={"display": "flex", "gap": "24px", "flexWrap": "wrap", "alignItems": "flex-start",
-                        "background": "#f6f8fa", "border": "1px solid #e5e8eb", "borderRadius": "8px",
-                        "padding": "14px 18px"}, children=[
-            html.Div(style={"minWidth": "320px"}, children=[
-                html.Label("Compare by", style=LABEL),
-                dcc.RadioItems(id="michael-compare", value="day", inline=True,
-                               options=[{"label": "Day of week", "value": "day"},
-                                        {"label": "Time of day", "value": "time"},
-                                        {"label": "Academic period", "value": "period"}],
-                               inputStyle={"marginRight": "6px"},
-                               labelStyle={"marginRight": "18px", "fontSize": "15px", "cursor": "pointer"}),
-            ]),
-            _filter_box("days", "Days", DAY_FILTER),
-            _filter_box("time", "Start time", TIME_FILTER),
-        ]),
-        dcc.Graph(id="michael-chart", config={"displayModeBar": False}, style={"marginTop": "16px"}),
-        html.Div(style={"borderTop": "1px solid #e5e8eb", "paddingTop": "10px"}, children=[
-            html.Div(id="michael-extremes", style={"fontSize": "16px"}),
-            html.Ul(id="michael-notes", style={"color": MUTED, "fontSize": "14px", "margin": "6px 0 0",
-                                               "paddingLeft": "0", "listStyle": "none"}),
-        ]),
-        html.Div("Numbers behind the chart", style=SECTION),
-        dash_table.DataTable(
-            id="michael-table",
-            columns=[{"name": ["", ""], "id": "x"},
-                     {"name": ["6-person rooms", "Renewal rate"], "id": "r6"},
-                     {"name": ["6-person rooms", "Renewed / checked-in"], "id": "n6"},
-                     {"name": ["8-person rooms", "Renewal rate"], "id": "r8"},
-                     {"name": ["8-person rooms", "Renewed / checked-in"], "id": "n8"}],
-            merge_duplicate_headers=True,
-            style_table={"border": "1px solid #e5e8eb", "borderRadius": "6px", "overflow": "hidden"},
-            style_cell={"fontFamily": FONT, "fontSize": "15px", "padding": "8px 12px", "textAlign": "right",
-                        "color": INK, "border": "none", "borderBottom": "1px solid #eef0f2"},
-            style_cell_conditional=[{"if": {"column_id": "x"}, "textAlign": "left", "fontWeight": 600}],
-            style_header={"fontWeight": 600, "background": "#f6f8fa", "color": INK},
-            style_data_conditional=[{"if": {"row_index": "odd"}, "background": "#fbfcfd"}],
-        ),
-        html.Details(style={"margin": "28px 0 10px", "fontSize": "15px"}, children=[
-            html.Summary("How the renewal rate is calculated",
-                         style={"cursor": "pointer", "fontWeight": 600, "fontSize": "16px"}),
-            html.Ul(style={"lineHeight": "1.8", "marginTop": "8px"}, children=[
-                html.Li("Renewal rate = renewed bookings ÷ checked-in bookings (renewals themselves are not "
-                        "counted as bookings)."),
-                html.Li("Cancelled and no-show bookings are left out: they cannot be renewed."),
-                html.Li("A booking can be renewed at most once, so the rate is never above 100%."),
-                html.Li("Day and start time are those of the original booking. "
-                        "Final exam period = exam week + the two weeks before."),
-                html.Li(f"Bars with fewer than {MIN_N} bookings are faded and marked “too few” (“few” in the hourly view)."),
-            ]),
-        ]),
-        html.P(["Source: Team 05 synthetic data v1.2 (generated, not real library bookings; patterns "
-                "reflect its assumptions). Rules: ",
-                html.A("NTHU Library discussion-room rules", href=RULES_URL, target="_blank")],
-               style={"color": MUTED, "fontSize": "13px", "margin": "8px 0 24px"}),
+    """Michael's view as one card (no period dropdown: it uses the team's shared one)."""
+    return html.Section(id="michael-view", style=CARD, children=[
+        html.P("RULE 2 · RENEWALS", style=KICKER),
+        html.H2("How long do students stay when they renew?", style=TITLE),
+        html.Div(id="michael-where", style={**SMALL, "margin": "0 0 8px"}),
+        html.Div(style={"margin": "0 0 8px", "display": "flex", "alignItems": "baseline", "flexWrap": "wrap"},
+                 children=[html.Span(id="michael-hero", style=HERO), html.Span(id="michael-note", style=HERO_NOTE)]),
+        dcc.RadioItems(id="michael-tab", value="chart", options=[{"label": t, "value": k} for k, t in TABS.items()],
+                       inline=True, inputStyle={"marginRight": "4px"},
+                       labelStyle={"marginRight": "14px", "cursor": "pointer", "fontSize": "13px"}),
+        html.Div(style={"display": "grid", "gridTemplateColumns": "minmax(0, 1fr)", "marginTop": "4px"}, children=[
+            html.Div(id="michael-chart-pane", style=PANE, children=[
+                dcc.Graph(id="michael-chart", config={"displayModeBar": False}, style={"height": f"{CHART_H}px"})]),
+            html.Div(id="michael-table-pane", style=PANE | HIDDEN, children=[
+                html.Div(id="michael-table"), html.P(id="michael-table-foot", style={**SMALL, "margin": "6px 0 0"})])]),
+        html.P(id="michael-cap", style=CAPTION),
     ])
 
 
-def register_michael_callbacks(app, period_id="period", db_path=DEFAULT_DB):
-    """Connect Michael's view to the shared period dropdown and its own controls."""
-    df, cal = load(db_path)
+def register_michael_callbacks(app, period_id="period", db_path=DEFAULT_DB, cell_id=None):
+    """Connect the view to the shared period dropdown and, if given, the heatmap's clicked cell
+    (a dcc.Store holding {"wd": 0-6 Monday first, "hour": 8-21} or None)."""
+    df, days, hours = load(db_path), open_days(db_path), opening_hours(db_path)
 
-    @app.callback(Output("michael-days-box", "style"), Output("michael-time-box", "style"),
-                  Input("michael-compare", "value"))
-    def michael_show_filters(compare):
-        return (HIDE if compare == "day" else SHOW), (HIDE if compare == "time" else SHOW)
+    @app.callback(Output("michael-chart-pane", "style"), Output("michael-table-pane", "style"),
+                  Input("michael-tab", "value"))
+    def switch_pane(tab):
+        return (PANE | HIDDEN, PANE) if tab == "table" else (PANE, PANE | HIDDEN)
 
-    @app.callback(Output("michael-chart", "figure"), Output("michael-extremes", "children"),
-                  Output("michael-notes", "children"), Output("michael-table", "data"),
-                  Input(period_id, "value"), Input("michael-compare", "value"),
-                  Input("michael-days", "value"), Input("michael-time", "value"))
-    def update_michael_view(period, compare, days, time):
-        return build_view(df, cal, compare, period or "all", days, time)
+    @app.callback(Output("michael-where", "children"), Output("michael-hero", "children"),
+                  Output("michael-note", "children"), Output("michael-cap", "children"),
+                  Output("michael-chart", "figure"), Output("michael-table", "children"),
+                  Output("michael-table-foot", "children"),
+                  Input(period_id, "value"), *([Input(cell_id, "data")] if cell_id else []))
+    def update_michael_view(period, cell=None):
+        s = summarise(df, period, cell)
+        t = texts(s, period, cell)
+        foot = ("Per day is shown for all hours only (one hour has too few renewals)" if cell else
+                "Per day = renewals ÷ days the library was open")
+        return (t["where"], t["hero"], t["note"], t["cap"], build_chart(s, empty_reason(period, cell, hours)),
+                build_table(table_rows(df, days, cell), period), foot)
 
     return update_michael_view
 
 
-# ---------------------------------------------------------------------------
-# 5. Run on its own for testing
-# ---------------------------------------------------------------------------
 if __name__ == "__main__":
     from dash import Dash
 
     app = Dash(__name__)
-    app.title = "Team 05 - Michael - Renewal rate"
-    app.layout = html.Div(style={"fontFamily": FONT, "maxWidth": "1000px", "margin": "24px auto",
-                                 "padding": "0 20px"}, children=[
-        html.Label("Period (stands in for the team's shared filter)", style=LABEL),
-        dcc.Dropdown(id="period", value="all", clearable=False,
-                     style={"width": "260px", "marginBottom": "20px", "fontSize": "15px"},
-                     options=[{"label": v, "value": k} for k, v in PERIOD_LABELS.items()]),
-        michael_layout(),
+    app.title = "Team 05 - Michael - Renewals"
+    app.layout = html.Div(style={"fontFamily": FONT, "background": "#f4f3f0", "padding": "20px 28px",
+                                 "minHeight": "100vh"}, children=[
+        html.Label("Period (stands in for the team's shared filter)"),
+        dcc.Dropdown(id="period", value="final", clearable=False, style={"width": "260px", "margin": "6px 0 14px"},
+                     options=[{"label": v, "value": k} for k, v in PERIODS.items()]),
+        html.Div(michael_layout(), style={"maxWidth": "520px"}),
     ])
     register_michael_callbacks(app, period_id="period")
     app.run(debug=False, port=8050)

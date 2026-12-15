@@ -31,6 +31,8 @@ import pandas as pd
 import plotly.graph_objects as go
 from dash import Input, Output, dcc, html
 
+from periods import set_periods
+
 DEFAULT_DB = Path(__file__).resolve().parent / "data" / "private" / "team05_real.db"
 
 EXAM = ["midterm", "final"]
@@ -69,6 +71,7 @@ def load_rule1(db_path=DEFAULT_DB):
                     "period_type FROM v_cancellation", con)
     con.close()
     for df in (b, x):
+        set_periods(df)                              # periods from periods.py (the 114 calendar), not the database
         df["s"], df["e"] = _minutes(df.start_time), _minutes(df.end_time)
         df["wd"] = pd.to_datetime(df.date).dt.dayofweek
         df["hour"] = df.start_hour
@@ -94,7 +97,9 @@ def load_rule1(db_path=DEFAULT_DB):
     return {"gu": gu, "res": res, "ended": ended[["date", "period_type", "wd", "hour", "left", "e", "rebooked"]]}
 
 
-def in_period(df, period):
+def in_period(df, period, dates=None):
+    if dates is not None:                                    # the dashboard's dates (period +- week offsets)
+        return df[df.date.isin(dates)]
     if period in (None, "all"):
         return df
     return df[df.period_type.isin(EXAM)] if period == "exam" else df[df.period_type == period]
@@ -121,6 +126,9 @@ CAPTION = {"fontSize": "13px", "color": MUTED, "margin": "6px 0 0"}
 
 
 # ---------------------------------------------------------------- 3. CHART
+CHART_HEIGHT = 190      # px, the same height as the other rule charts on the dashboard
+
+
 def make_figure(gu, n):
     """Each bar = share of all reservations, split: solid = room left empty, hatched = used again."""
     agg = gu.groupby("kind").agg(k=("rebooked", "size"), reb=("rebooked", "sum")).reindex(GIVE_UP).fillna(0)
@@ -143,7 +151,7 @@ def make_figure(gu, n):
                textfont=dict(color=[AMBER_INK if r else INK for r in rule], size=12), **common),
     ])
     top = float((k / n).max()) or 0.01
-    fig.update_layout(height=240, barmode="stack", barcornerradius=4, showlegend=False,
+    fig.update_layout(height=CHART_HEIGHT, barmode="stack", barcornerradius=4, showlegend=False,
                       margin=dict(l=8, r=8, t=4, b=36), font=dict(family=FONT, color=INK, size=13),
                       paper_bgcolor="white", plot_bgcolor="white",
                       hoverlabel=dict(bgcolor="white", bordercolor="#cccccc", font=dict(color=INK, size=13),
@@ -156,14 +164,14 @@ def make_figure(gu, n):
     return fig
 
 
-def rule1_outputs(period, cell=None, db_path=DEFAULT_DB):
+def rule1_outputs(period, cell=None, db_path=DEFAULT_DB, linked=False, dates=None):
     """figure, headline number, headline note, caption, 'which hours' line."""
     d = load_rule1(db_path)
-    gu = in_cell(in_period(d["gu"], period), cell)
-    n = max(len(in_cell(in_period(d["res"], period), cell)), 1)
+    gu = in_cell(in_period(d["gu"], period, dates), cell)
+    n = max(len(in_cell(in_period(d["res"], period, dates), cell)), 1)
     canc, early = gu[gu.kind != ENDED], gu[gu.kind == ENDED]
     where = (f"Only {DAYS[cell['wd']]} {cell['hour']}:00 (clicked in the heatmap)" if cell
-             else f"All hours of {SHORT[period or 'all']} · click a heatmap cell to narrow")
+             else f"All hours of {SHORT[period or 'all']}" + (" · click a heatmap cell to narrow" if linked else ""))
     caption = ("Share of all reservations · solid = the room stayed empty, light = someone else booked it again · "
                "amber = a rule could apply"
                + (f" · cancelled rooms were used again in {canc.rebooked.mean():.0%} of cases, rooms left early in "
@@ -197,12 +205,14 @@ def kelly_layout():
     ])
 
 
-def register_kelly_callbacks(app, period_id="period", db_path=DEFAULT_DB, cell_id=None):
+def register_kelly_callbacks(app, period_id="period", db_path=DEFAULT_DB, cell_id=None, scope_id=None):
     """Connect Kelly's view to the shared period dropdown and, if given, the heatmap's clicked cell
     (a dcc.Store holding {"wd": 0-6 Monday first, "hour": 8-21} or None)."""
     outputs = [Output("kelly-chart", "figure"), Output("kelly-hero", "children"), Output("kelly-note", "children"),
                Output("kelly-cap", "children"), Output("kelly-where", "children")]
-    inputs = [Input(period_id, "value")] + ([Input(cell_id, "data")] if cell_id else [])
+    # scope_id (optional): a dcc.Store holding {"period", "start", "end", "dates"} when the page has week offsets
+    source = Input(scope_id, "data") if scope_id else Input(period_id, "value")
+    inputs = [source] + ([Input(cell_id, "data")] if cell_id else [])
 
     if not is_library_db(db_path):
         @app.callback(*outputs, *inputs)
@@ -212,8 +222,9 @@ def register_kelly_callbacks(app, period_id="period", db_path=DEFAULT_DB, cell_i
         return kelly_needs_library_data
 
     @app.callback(*outputs, *inputs)
-    def update_kelly_view(period, cell=None):
-        return rule1_outputs(period, cell, db_path)
+    def update_kelly_view(scope, cell=None):
+        period, dates = (scope["period"], scope["dates"]) if scope_id else (scope, None)
+        return rule1_outputs(period, cell, db_path, linked=bool(cell_id), dates=dates)
 
     return update_kelly_view
 

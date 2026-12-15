@@ -17,24 +17,38 @@ Data     : team05_real.db (REAL, de-identified library data: keep it out of the 
            Also runs on the synthetic data/team05.db, so app.py works without the real data.
 
 ---------------------------------------------------------------------------------------------
-整合說明（給負責總 dashboard 的組員）：接法和 Kelly 的 Rule 1 一樣
+整合說明（給負責總 dashboard 的組員）
 ---------------------------------------------------------------------------------------------
-    from michael_view import michael_layout, register_michael_callbacks, michael_kpi
+    from michael_view import michael_layout, register_michael_callbacks, michael_kpi, METHOD   # 1. 匯入
 
-    michael_layout()                                                       # 1. Rule 2 卡片
-    register_michael_callbacks(app, period_id="period", db_path=DB,        # 2. 接期間選單和熱力圖
-                               cell_id="cell")                             #    cell_id 可以不給
-    title, value, note = michael_kpi("final", DB)                          # 3. 左邊 KPI 卡的三行字
-        -> ("Average stay with renewal", "2 h 42 min", "216 renewals beyond 2 h")
+    app.layout = html.Div([
+        dcc.Dropdown(id="period", value="final", options=[...]),       # 全組共用的期間選單
+        dcc.Store(id="cell"),                                           # 熱力圖點到的格子
+        ...,
+        michael_layout(),                                               # 2. 放進版面（Rule 2 卡片）
+        ...,
+    ])
+    register_michael_callbacks(app, period_id="period", db_path=DB,    # 3. 接上 callback
+                               cell_id="cell")
 
-* period_id：全組共用期間選單的 id，值是 period_type 的五個值（"all" 也可以）。
-* cell_id  ：熱力圖點選的格子，dcc.Store，值 {"wd": 0-6（星期一 = 0）, "hour": 8-21}，沒點時 None。
-             和 Rule 1 一樣，只留「在那個小時開始」的預約。
-* 元件 id 都以 "michael-" 開頭，沒有自己的期間選單，也沒有自己的熱力圖按鈕。
-* METHOD：放進總 dashboard「Definitions & data notes」的說明文字（卡片上不放）。
+    michael_kpi("final", DB)                                            # 4.（選用）左邊 KPI 卡的三行字
+    # -> ("Average stay with renewal", "2 h 42 min", "216 renewals beyond 2 h")
 
-單獨測試：python michael_view.py -> http://127.0.0.1:8050
-驗證數字：python check_michael_view.py（從圖書館原始 csv 重新計算）
+參數說明
+* period_id ：全組共用期間選單的 id。選單的值可以是 "all"，
+              或 academic_calendar 的 period_type（regular、midterm、final、winter_break、summer_break）。
+* cell_id   ：熱力圖點選格子的 dcc.Store 的 id，內容是 {"wd": 0-6（星期一 = 0）, "hour": 8-21}，
+              沒點時是 None。點了以後，這張卡只看「在那個小時開始」的預約；
+              不給 cell_id 就一直顯示整個期間。
+* db_path   ：team05_real.db 的路徑。不給的話，會依序找 data/private/、data/、這個檔案旁邊的
+              team05_real.db；都找不到就用合成資料 data/team05.db（所以 app.py 也能跑）。
+* METHOD    ：Rule 2 的定義說明（一段英文），放進總 dashboard 最下面的「Definitions & data notes」。
+* 這個 view 的所有元件 id 都以 "michael-" 開頭，不會跟其他人的元件撞名。
+* 真實資料：team05_real.db 不能上傳到公開的 GitHub repo（放在 data/private/，已被 .gitignore 排除）。
+
+單獨測試：python michael_view.py   -> http://127.0.0.1:8050（會附一個臨時的期間選單）
+驗證數字：python check_michael_view.py（從圖書館原始 csv 重新計算預期值）
+需要套件：pip install dash plotly pandas
 
 Acknowledgement: drafted with help from Claude (AI); I have run, checked and can modify the code.
 """
@@ -253,7 +267,7 @@ METHOD = ("Rule 2 is Michael's view (michael_view.py): it counts renewals whose 
           "but left out of the average. 'Left before 2 h' = booked more than 2 h in total but checked out within 2 h.")
 
 # ---------------------------------------------------------------------------
-# 4. Layout and callbacks (what the team dashboard imports). Type scale = Kelly's and Ready's cards.
+# 4. Layout and callbacks (what the team dashboard imports). Same type scale as the other rule cards.
 # ---------------------------------------------------------------------------
 CARD = {"background": "white", "borderRadius": "14px", "padding": "18px 20px", "minWidth": 0,
         "border": "1px solid #e7e5df", "fontFamily": FONT, "color": INK}

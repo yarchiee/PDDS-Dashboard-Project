@@ -6,7 +6,7 @@ Decision : which booking rules should change, and in which periods?
 Layout   : header with the period filter and Ivy's week offsets (one set of dates for every view) -> 4 headline numbers
            -> CONTEXT  when are rooms busiest? Ivy's view (ivy_view.py): booking rate / no-shows; click = focus
            -> RULE 1   rooms given up: Kelly's view (kelly_view.py), follows the clicked heatmap cell
-              RULE 2   renewals (do a few groups renew again and again?)
+              RULE 2   renewals: Michael's view (michael_view.py), follows the clicked heatmap cell
               RULE 3   weekly cap: Ready's view (ready_view.py), imported unchanged; its slider also drives COMPARE
            -> COMPARE  every rule on ONE unit: room-hours freed when all 14 rooms are taken
 Colours  : NTHU purple #6D2077 = booking data (heatmap, headline numbers) · amber #E39B2B = where a rule
@@ -19,7 +19,6 @@ Key definitions (all from data/private/team05_real.db, opened read-only)
                    from the start until the system cancels the booking.
 * Booking rate   : checked-in room-hours / open room-hours, Ivy's definition (see ivy_view.py).
 * Full half-hour : an open half-hour in which all 14 rooms were held at some point.
-* Group          : the same 3 registered card numbers (the data has no group id).
 * Weekly cap N   : a used booking is over the cap if, for any of its members, it is their (N+1)th or later
                    used booking that ISO week (Mon-Sun), in time order (same as Ready's view).
 
@@ -41,6 +40,11 @@ from periods import set_periods                                                 
 from ivy_view import booking_rate, cell_from_click, ivy_layout, period_dates, register_ivy_callbacks             # context: Ivy's heatmap
 from kelly_view import ENDED, kelly_layout, load_rule1, register_kelly_callbacks   # Rule 1: Kelly's view
 from ready_view import build_figure, load_participation, ready_layout, weekly_cap_summary   # Rule 3: Ready's view, unmodified
+from michael_view import (METHOD as RULE2_METHOD, DAYS as M_DAYS, HIDDEN as M_HIDDEN, PANE as M_PANE,   # Rule 2:
+                          build_chart as michael_chart, build_table as michael_table,                # Michael's view,
+                          empty_reason as michael_empty_reason, hm as michael_hm, load as michael_load,  # unmodified
+                          michael_layout, plural as michael_plural, summarise as michael_summarise,
+                          table_rows as michael_table_rows, texts as michael_texts)
 
 DB = Path(__file__).resolve().parent / "data" / "private" / "team05_real.db"
 ROOMS, SLOT = 14, 30
@@ -147,7 +151,6 @@ def load():
     b["oe"] = np.where(b.est_original_end_time.notna(), _minutes(b.est_original_end_time.fillna("00:00")), b.e)
     b["wd"] = pd.to_datetime(b.date).dt.dayofweek
     b["used"] = b.outcome == "completed"
-    b["grp"] = b.booking_id.map(mem.groupby("booking_id").user_id.apply(lambda s: "|".join(sorted(s))))
 
     # weekly rank of USED bookings per member; a booking's rank = its members' max
     b["week"] = pd.to_datetime(b.date).dt.strftime("%G-W%V")
@@ -233,34 +236,6 @@ def _base(fig, height, **kw):
     return fig
 
 
-RENEW_BINS = ["1", "2", "3", "4", "5", "6+"]
-
-
-def renewal_groups(scope, cell=None):
-    """Renewals per group in the period; with a clicked cell, only the groups that renewed in that hour
-    (still counting all their renewals in the period, so a heavy renewer stays visible)."""
-    b = in_scope(load()["b"], scope)
-    r = b[b.renewed == 1].groupby("grp").size()
-    if cell:
-        r = r[r.index.isin(in_cell(b[b.renewed == 1], cell, hour="start_hour").grp)]
-    return r
-
-
-def renewal_chart(scope, cell=None):
-    r = renewal_groups(scope, cell)
-    counts = r.clip(upper=6).value_counts().reindex(range(1, 7), fill_value=0)
-    heavy = [i >= 3 for i in range(1, 7)]
-    fig = go.Figure(go.Bar(
-        x=RENEW_BINS, y=counts.values, marker_color=[AMBER if h else GREY for h in heavy], width=0.7,
-        text=[f"{v:,}" for v in counts.values], textposition="outside", cliponaxis=False,
-        textfont=dict(color=[AMBER_INK if h else INK for h in heavy]),
-        hovertemplate="%{y:,} groups renewed %{x} times<extra></extra>"))
-    fig = _base(fig, RULE_CHART_HEIGHT + 22, margin=dict(l=8, r=8, t=16, b=36))
-    fig.update_xaxes(title=_axis_title("Renewals per group"), type="category")
-    fig.update_yaxes(title=_axis_title("Groups"), rangemode="tozero")
-    return fig
-
-
 RULES = {
     "cap": ("Weekly cap of {cap}", "used bookings over the cap that fall in full hours"),
     "early": ("Release rooms when groups leave early", "time after an early check-out, in full hours"),
@@ -295,14 +270,26 @@ def tiles(scope):
     g, b, x = in_scope(d["grid"], scope), in_scope(d["b"], scope), in_scope(d["x"], scope)
     used = int(b.used.sum())
     not_in = int((x.cancel_type == "no_show").sum() + b.outcome.isin(["no_show", "not_checked_in"]).sum())
-    renewed = int(b[b.used].renewed.sum())
     return [
         ("Booking rate (checked in)", f"{booking_rate(scope['period'], DB, scope['start'], scope['end']):.0%}", "of open room-hours were used"),
         ("No-show rate", f"{not_in / max(used + not_in, 1):.1%}", f"{not_in:,} of {used + not_in:,} bookings not checked in"),
-        ("Renewal rate", f"{renewed / max(used, 1):.0%}", f"{renewed:,} of {used:,} used bookings were renewed"),
+        michael_tile(scope),                         # Rule 2's headline: average stay with a renewal beyond 2 h
         ("Every room taken", f"{g.full.mean():.1%}" if len(g) else "–",
          f"of open hours ({g.full.sum() * SLOT / 60:,.0f} h) had no free room"),
     ]
+
+
+def michael_card():
+    """Michael's card, with his definition note folded under it."""
+    card = michael_layout()
+    # his chart at the same height as the other rule charts, so the three cards fit the first screen
+    graph = next(c for c in card.children if getattr(c, "children", None) and isinstance(c.children, list)
+                 and any(getattr(x, "id", "") == "michael-chart-pane" for x in c.children))
+    graph.children[0].children[0].style = {"height": f"{RULE_CHART_HEIGHT}px"}
+    card.children.append(html.Details(style={"fontSize": "12px", "color": MUTED, "marginTop": "6px"}, children=[
+        html.Summary("How Rule 2 is counted", style={"cursor": "pointer"}),
+        html.P(RULE2_METHOD, style={"margin": "4px 0 0", "lineHeight": 1.45})]))
+    return card
 
 
 def subtitle(scope):
@@ -445,7 +432,7 @@ app.layout = html.Div(style={"fontFamily": FONT, "color": INK}, children=[
     html.Div(style={**PAGE_BOX, "flex": "1 0 auto", "padding": "10px 32px"}, children=[
         # numbers stacked beside the heatmap; this row grows with the window
         html.Div(style={"display": "grid", "gap": "10px", "gridTemplateColumns": "300px minmax(0, 1fr)",
-                        "flex": "1 0 auto", "minHeight": "410px"}, children=[
+                        "flex": "1 0 auto", "minHeight": "340px"}, children=[
             html.Div(style={"display": "flex", "flexDirection": "column", "gap": "10px"},
                      children=[tile(i) for i in range(4)]),
             ivy_layout(),
@@ -454,8 +441,7 @@ app.layout = html.Div(style={"fontFamily": FONT, "color": INK}, children=[
         html.Div(style={"display": "grid", "gap": "10px", "gridTemplateColumns": "repeat(auto-fit, minmax(440px, 1fr))",
                         "alignItems": "stretch"}, children=[
             kelly_layout(),
-            rule_card("RULE 2 · RENEWALS", "Do a few groups renew again and again?",
-                      ("r2-hero", "r2-note"), [dcc.Graph(id="r2", config=GRAPH)], "r2-cap"),
+            michael_card(),
             ready_layout(),
         ]),
     ]),
@@ -507,21 +493,6 @@ def update_period(scope):
     return [subtitle(scope)] + [v for tl in tiles(scope) for v in tl]
 
 
-@app.callback(Output("r2", "figure"), Output("r2-hero", "children"), Output("r2-note", "children"),
-              Output("r2-cap", "children"), Output("r2-where", "children"),
-              Input("scope", "data"), Input("cell", "data"))
-def update_rule2(scope, cell):
-    """Rule 2 follows the heatmap: a clicked cell keeps only the groups that renewed in that hour."""
-    where = (f"Only {DAYS[cell['wd']]} {cell['hour']}:00 (clicked in the heatmap)" if cell
-             else f"All hours of {name(scope)} · click a heatmap cell to narrow")
-    r = renewal_groups(scope, cell)
-    heavy = r[r >= 3]
-    r2_cap = (f"Groups (same 3 members) by renewals in {name(scope)}"
-              + (" · only groups that renewed at this hour, counting all their renewals" if cell else "")
-              + f" · amber = 3 or more · {int(r.sum()):,} renewals in all")
-
-    return (renewal_chart(scope, cell), f"{heavy.sum() / max(r.sum(), 1):.0%}",
-            f"of renewals came from {len(heavy):,} group{'' if len(heavy) == 1 else 's'}", r2_cap, where)
 
 
 @app.callback(Output("compare", "figure"), Output("consider", "children"), Output("focus", "children"),
@@ -538,6 +509,63 @@ def update_compare(scope, cap, cell):
 
 register_ivy_callbacks(app, db_path=DB, cell_id="cell", scope_id="scope")
 register_kelly_callbacks(app, db_path=DB, cell_id="cell", scope_id="scope")
+
+# Rule 2: Michael's own functions on the dashboard's dates (his register_michael_callbacks filters by the
+# database's period_type and has no week offsets; this does the same with the page's dates and periods.py)
+MICHAEL = set_periods(michael_load(DB).copy())
+
+
+def _michael_calendar():
+    """Open days per period and opening hours per (period, weekday), as Michael's open_days / opening_hours,
+    with the periods from periods.py."""
+    con = sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True)
+    cal = pd.read_sql("SELECT date, period_type, open_time, close_time FROM academic_calendar "
+                      "WHERE open_time IS NOT NULL AND open_time <> ''", con)
+    con.close()
+    cal = set_periods(cal)
+    cal["wd"] = pd.to_datetime(cal.date).dt.dayofweek
+    cal["o"], cal["c"] = _minutes(cal.open_time), _minutes(cal.close_time)
+    hours = cal.groupby(["period_type", "wd"]).agg(o=("o", "min"), c=("c", "max"))
+    return cal.period_type.value_counts().to_dict(), {k: (int(r.o), int(r.c)) for k, r in hours.iterrows()}
+
+
+MICHAEL_DAYS, MICHAEL_HOURS = _michael_calendar()
+
+
+def michael_scope(scope):
+    """Michael's checked-in bookings on the dashboard's dates."""
+    return MICHAEL[MICHAEL.date.isin(scope["dates"])]
+
+
+@app.callback(Output("michael-chart-pane", "style"), Output("michael-table-pane", "style"),
+              Input("michael-tab", "value"))
+def michael_switch_pane(tab):
+    return (M_PANE | M_HIDDEN, M_PANE) if tab == "table" else (M_PANE, M_PANE | M_HIDDEN)
+
+
+@app.callback(Output("michael-where", "children"), Output("michael-hero", "children"),
+              Output("michael-note", "children"), Output("michael-cap", "children"),
+              Output("michael-chart", "figure"), Output("michael-table", "children"),
+              Output("michael-table-foot", "children"),
+              Input("scope", "data"), Input("cell", "data"))
+def update_michael(scope, cell):
+    s = michael_summarise(michael_scope(scope), None, cell)
+    t = michael_texts(s, scope["period"], cell)
+    where = (f"{name(scope, PERIODS)} · only {M_DAYS[cell['wd']]} {cell['hour']}:00 (clicked in the heatmap)" if cell
+             else f"{name(scope, PERIODS)} · all hours · click a heatmap cell to narrow")
+    foot = ("Per day is shown for all hours only (one hour has too few renewals)" if cell else
+            "Per day = renewals ÷ days the library was open")
+    fig = michael_chart(s, michael_empty_reason(scope["period"], cell, MICHAEL_HOURS))
+    fig.update_layout(height=RULE_CHART_HEIGHT)         # Michael's chart, only shorter to fit the screen
+    return (where, t["hero"], t["note"], t["cap"], fig,
+            michael_table(michael_table_rows(MICHAEL, MICHAEL_DAYS, cell), scope["period"]), foot)
+
+
+def michael_tile(scope):
+    """Rule 2's headline for the tile on the left (same text as Michael's michael_kpi)."""
+    s = michael_summarise(michael_scope(scope), None)
+    return "Average stay with renewal", michael_hm(s["mean"]), f"{michael_plural(s['renewed'], 'renewal')} beyond 2 h"
+
 
 # Rule 3: Ready's own functions on the dashboard's dates (her register_ready_callbacks filters by period_type)
 READY = load_participation(DB)

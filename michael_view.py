@@ -10,8 +10,8 @@ Metric   : time used = check-out time - booked start time (average)
 Chart    : renewals by time used (horizontal bars, same form as Rule 1)
 Switch   : This period (chart) / All periods (table), in the same space, so the card keeps its height.
            The table shows renewals per OPEN DAY, not a rate: breaks have the highest renewal rate, partly because
-           so few bookings are made, but per open day they have the fewest renewals (midterms have 8 closed days).
-Filters  : academic period - the team's shared dropdown; time slot - the heatmap's clicked cell (optional)
+           so few bookings are made, but per open day they have the fewest renewals.
+Filters  : academic period - the team's shared dropdown (periods from periods.py); time slot - the heatmap's clicked cell (optional)
 Colours  : NTHU purple #6D2077 = booking data, grey #D3D1C7 = other (team design)
 Data     : team05_real.db (REAL, de-identified library data: keep it out of the public repo).
            Also runs on the synthetic data/team05.db, so app.py works without the real data.
@@ -32,7 +32,7 @@ Data     : team05_real.db (REAL, de-identified library data: keep it out of the 
                                cell_id="cell")
 
     michael_kpi("final", DB)                                            # 4.（選用）左邊 KPI 卡的三行字
-    # -> ("Average stay with renewal", "2 h 42 min", "216 renewals beyond 2 h")
+    # -> ("Average stay with renewal", "2 h 49 min", "70 renewals beyond 2 h")
 
 參數說明
 * period_id ：全組共用期間選單的 id。選單的值可以是 "all"，
@@ -59,6 +59,12 @@ from pathlib import Path
 import pandas as pd
 import plotly.graph_objects as go
 from dash import Input, Output, dcc, html
+
+try:                                     # the team's calendar of periods (periods.py, in the repo)
+    from periods import set_periods
+except ImportError:                      # without it, keep the database's period_type
+    def set_periods(df, col="period_type"):
+        return df
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_DB = next((p for p in (HERE / "data" / "private" / "team05_real.db", HERE / "data" / "team05_real.db",
@@ -108,6 +114,7 @@ def load(db_path=DEFAULT_DB):
     with sqlite3.connect(db_path) as con:
         real = con.execute("SELECT 1 FROM sqlite_master WHERE name = 'booking_status'").fetchone()
         df = pd.read_sql_query(SQL if real else SQL_SYNTHETIC, con)
+    df = set_periods(df)                                 # periods from periods.py (the team's 114 calendar)
     start = pd.to_datetime(df["date"] + " " + df["start_time"])
     end = pd.to_datetime(df["date"] + " " + df["end_time"])
     left = pd.to_datetime(df["left_at"])
@@ -124,26 +131,29 @@ def load(db_path=DEFAULT_DB):
 
 
 @lru_cache(maxsize=4)
-def open_days(db_path=DEFAULT_DB):
-    """Days the library was open, per period (closed days have no opening time). Same table in both databases."""
+def calendar(db_path=DEFAULT_DB):
+    """Open days (closed days have no opening time) with their period from periods.py and opening hours in minutes."""
     with sqlite3.connect(db_path) as con:
         real = con.execute("SELECT 1 FROM sqlite_master WHERE name = 'booking_status'").fetchone()
-        rows = con.execute(f"SELECT period_type, COUNT(*) FROM {'academic_calendar' if real else 'AcademicCalendar'} "
-                           "WHERE open_time IS NOT NULL AND open_time <> '' GROUP BY period_type").fetchall()
-    return dict(rows)
+        cal = pd.read_sql_query(f"SELECT date, period_type, open_time, close_time "
+                                f"FROM {'academic_calendar' if real else 'AcademicCalendar'} "
+                                "WHERE open_time IS NOT NULL AND open_time <> ''", con)
+    cal = set_periods(cal)
+    cal["wd"] = pd.to_datetime(cal["date"]).dt.dayofweek
+    mins = lambda s: s.str[:2].astype(int) * 60 + s.str[3:5].astype(int)
+    cal["open"], cal["close"] = mins(cal["open_time"]), mins(cal["close_time"])
+    return cal
 
 
-@lru_cache(maxsize=4)
+def open_days(db_path=DEFAULT_DB):
+    """Days the library was open, per period."""
+    return calendar(db_path)["period_type"].value_counts().to_dict()
+
+
 def opening_hours(db_path=DEFAULT_DB):
     """{(period, weekday 0 = Monday): (earliest opening, latest closing)} in minutes after midnight."""
-    with sqlite3.connect(db_path) as con:
-        real = con.execute("SELECT 1 FROM sqlite_master WHERE name = 'booking_status'").fetchone()
-        rows = con.execute(f"SELECT period_type, (CAST(strftime('%w', date) AS INTEGER) + 6) % 7, "
-                           "MIN(open_time), MAX(close_time) "
-                           f"FROM {'academic_calendar' if real else 'AcademicCalendar'} "
-                           "WHERE open_time IS NOT NULL AND open_time <> '' GROUP BY 1, 2").fetchall()
-    mins = lambda hhmm: int(hhmm[:2]) * 60 + int(hhmm[3:5])
-    return {(p, wd): (mins(o), mins(c)) for p, wd, o, c in rows}
+    g = calendar(db_path).groupby(["period_type", "wd"]).agg(o=("open", "min"), c=("close", "max"))
+    return {k: (int(r.o), int(r.c)) for k, r in g.iterrows()}
 
 
 def empty_reason(period, cell, hours):
@@ -261,8 +271,8 @@ def table_rows(df, days, cell=None):
 # For the team's "Definitions & data notes" section (not shown on the card)
 METHOD = ("Rule 2 is Michael's view (michael_view.py): it counts renewals whose total booked time (first booking + "
           "renewal) is more than 2 hours, whatever the length of the first booking; a 30-min booking renewed for "
-          "30 min is left out. Per day = these renewals ÷ days the library was open in the period (midterms have "
-          "34, finals 42, because of holidays); it is not shown for a single heatmap cell. Time used = check-out time − booked start, "
+          "30 min is left out. Periods follow periods.py (midterm and final = the exam week). Per day = these renewals ÷ "
+          "days the library was open in the period; it is not shown for a single heatmap cell. Time used = check-out time − booked start, "
           "counted up to the booked end (4 h at most); renewals without a check-out (status 'checked in') are counted "
           "but left out of the average. 'Left before 2 h' = booked more than 2 h in total but checked out within 2 h.")
 

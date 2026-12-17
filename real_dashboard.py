@@ -3,12 +3,14 @@ Team 05 - NTHU Main Library discussion rooms, on the REAL library data (trial br
 
 User     : library staff who set the discussion-room rules.
 Decision : which booking rules should change, and in which periods?
-Layout   : header with the period filter and Ivy's week offsets (one set of dates for every view) -> 4 headline numbers
-           -> CONTEXT  when are rooms busiest? Ivy's view (ivy_view.py): booking rate / no-shows; click = focus
-           -> RULE 1   rooms given up: Kelly's view (kelly_view.py), follows the clicked heatmap cell
-              RULE 2   renewals: Michael's view (michael_view.py), follows the clicked heatmap cell
-              RULE 3   weekly cap: Ready's view (ready_view.py), imported unchanged; its slider also drives COMPARE
-           -> COMPARE  every rule on ONE unit: room-hours freed when all 14 rooms are taken
+Layout   : header with the period filter and Ivy's week offsets (one set of dates for every view)
+           -> 3 headline numbers beside DECIDE: one slider or switch per rule, numbered like the Rule cards
+              (1 early release and no-show wait, 2 renewal limit, 3 booking cap): people limited and room time
+              given back in full hours, per rule and in total
+           -> CONTEXT  when are rooms busiest? Ivy's view (ivy_view.py); outlines show the full hours the rules free
+           -> RULE 1   rooms given up: Kelly's view (kelly_view.py) · RULE 2 renewals: Michael's view
+              (michael_view.py) · RULE 3 booking cap: Ready's view (ready_view.py). Rules 1 and 2 follow the
+              clicked heatmap cell; every view follows the sliders. Definitions sit behind "How ... is counted".
 Colours  : NTHU purple #6D2077 = booking data (heatmap, headline numbers) · amber #E39B2B = where a rule
            applies · grey #D3D1C7 = other. Amber and grey are below 3:1 on white, so their bars are labelled.
 
@@ -19,8 +21,15 @@ Key definitions (all from data/private/team05_real.db, opened read-only)
                    from the start until the system cancels the booking.
 * Booking rate   : checked-in room-hours / open room-hours, Ivy's definition (see ivy_view.py).
 * Full half-hour : an open half-hour in which all 14 rooms were held at some point.
-* Weekly cap N   : a used booking is over the cap if, for any of its members, it is their (N+1)th or later
-                   used booking that ISO week (Mon-Sun), in time order (same as Ready's view).
+* Booking cap N  : a used booking is over the cap if, for any of its members, it is their (N+1)th or later
+                   used booking in the unit, in time order (Ready's view): regular weeks per week (Sun-Sat),
+                   the other periods per period and semester.
+* Renewal limit L: a renewal may add at most L minutes; renewed time beyond the first L minutes is freed.
+* No-show wait W : the system releases a booked room nobody checked into W minutes after the start.
+                   Groups that checked in more than W minutes late would lose the room (people limited).
+                   Bookings that ended early show their check-out time instead, so that count is a minimum.
+* Early release  : the room is freed when a group checks out 15+ min early (Kelly's definition).
+* Room time given back: freed room-minutes inside full half-hours, the same base for every rule.
 
 Run:  python real_dashboard.py   then open http://127.0.0.1:8070
 Data: data/private/team05_real.db (REAL, confidential; data/private/ is git-ignored, never commit it)
@@ -33,18 +42,20 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
 from dash import Dash, Input, Output, State, ctx, dcc, html
 
 from periods import set_periods                                                 # the 114 calendar, kept in git
-from ivy_view import booking_rate, cell_from_click, ivy_layout, period_dates, register_ivy_callbacks             # context: Ivy's heatmap
-from kelly_view import ENDED, kelly_layout, load_rule1, register_kelly_callbacks   # Rule 1: Kelly's view
-from ready_view import build_figure, load_participation, ready_layout, weekly_cap_summary   # Rule 3: Ready's view, unmodified
-from michael_view import (METHOD as RULE2_METHOD, DAYS as M_DAYS, HIDDEN as M_HIDDEN, PANE as M_PANE,   # Rule 2:
+from ivy_view import (booking_rate, cell_from_click, ivy_layout, period_dates,                  # context: Ivy's heatmap,
+                      make_figure as ivy_figure)                                                # drawn by her code
+from kelly_view import (AMBER_LIGHT as K_AMBER_LIGHT, GREY_LIGHT as K_GREY_LIGHT,          # Rule 1: Kelly's view,
+                        GREY_SOLID as K_GREY_SOLID, kelly_layout, load_rule1, rule1_outputs)     # drawn by her code
+from ready_view import (card_children as ready_card, cap_summary, load_participation, rank_in_units,   # Rule 3
+                        ready_layout, unit_text)
+from michael_view import (METHOD as RULE2_METHOD, CAPTION_TEXT as M_CAPTION, DAYS as M_DAYS, HIDDEN as M_HIDDEN, PANE as M_PANE,   # Rule 2:
                           build_chart as michael_chart, build_table as michael_table,                # Michael's view,
                           empty_reason as michael_empty_reason, hm as michael_hm, load as michael_load,  # unmodified
                           michael_layout, plural as michael_plural, summarise as michael_summarise,
-                          table_rows as michael_table_rows, texts as michael_texts)
+                          table_rows as michael_table_rows, texts as michael_texts, BINS as M_BINS)
 
 DB = Path(__file__).resolve().parent / "data" / "private" / "team05_real.db"
 ROOMS, SLOT = 14, 30
@@ -151,6 +162,10 @@ def load():
     b["oe"] = np.where(b.est_original_end_time.notna(), _minutes(b.est_original_end_time.fillna("00:00")), b.e)
     b["wd"] = pd.to_datetime(b.date).dt.dayofweek
     b["used"] = b.outcome == "completed"
+    # minutes after the start that a group checked in: only bookings whose last status is the check-in
+    # ("checked in", status 2) keep that time; bookings that ended early show their check-out time instead
+    start = pd.to_datetime(b.date + " " + b.start_time)
+    b["late"] = np.where(b.status_code == 2, (pd.to_datetime(b.status_at) - start).dt.total_seconds() / 60, np.nan)
 
     # weekly rank of USED bookings per member; a booking's rank = its members' max
     b["week"] = pd.to_datetime(b.date).dt.strftime("%G-W%V")
@@ -210,14 +225,66 @@ def full_slots(scope, cell=None):
     return g[["date", "slot"]]
 
 
-def rule_hours(scope, cap, cell=None):
-    """Room-hours each rule would free inside full half-hours."""
-    parts = load()["parts"]
-    fs = full_slots(scope, cell)
-    hrs = lambda df: df.merge(fs, on=["date", "slot"]).ov.sum() / 60
-    return {"cap": hrs(parts["cap"][parts["cap"]["rank"] > cap]), "renewal": hrs(parts["renewal"]),
-            "noshow": hrs(parts["noshow"]), "early": hrs(parts["early"]),
-            "full_room_hours": len(fs) * ROOMS * SLOT / 60, "full_hours": len(fs) * SLOT / 60}
+# ---------------------------------------------------------------------------- the rule sliders
+RULE_DEFAULTS = {"cap": 4, "renew": 60, "wait": 10, "early": "on"}
+RENEW_NOW, WAIT_NOW = 120, 13      # current rule: renew up to 2 h; no-show rooms released after a median 13 min
+
+
+@lru_cache(maxsize=16)
+def _cap_ranks(dates, per_week):
+    """Ready's ranking of every member's used bookings in the unit (week or period and semester)."""
+    data = READY[READY.date.isin(dates)]
+    return rank_in_units(data, per_week)
+
+
+@lru_cache(maxsize=256)
+def _simulate(dates, period, cap, renew, wait, early):
+    d = load()
+    scope = {"dates": list(dates)}
+    fs = full_slots(scope)
+    b, m = in_scope(d["b"], scope), in_scope(d["m"], scope)
+    used = b[b.used]
+    members = lambda ids: set(m[m.booking_id.isin(ids)].user_id)
+    hours = lambda iv: iv.merge(fs, on=["date", "slot"]).ov.sum() / 60 if len(iv) else 0.0
+
+    # 1. booking cap (Ready's view)
+    ready = cap_summary(_cap_ranks(dates, period == "regular"), cap)
+    cap_iv = _explode(used[used.booking_id.isin(ready["over_bookings"])][["date", "s", "e"]])
+
+    # 2. renewal limit: renewed time beyond the first `renew` minutes
+    r = used[(used.oe < used.e) & (used.e - used.oe > renew)].copy()
+    r["cut"] = r.oe + renew
+    ren_iv = _explode(r[["date", "cut", "e"]], s="cut")
+
+    # 3. no-show wait: no-show rooms released `wait` minutes after the start; late groups lose the room
+    ns = in_scope(d["ns"], scope)
+    ns = ns[ns.held > wait].copy()
+    ns["rel"] = ns.s + wait
+    ns_iv = _explode(ns[["date", "rel", "hold_e"]], s="rel", e="hold_e")
+    late = used[used.late > wait]
+
+    # 4. early release (Kelly's rooms left early), on or off
+    early_iv = in_scope(d["parts"]["early"], scope) if early == "on" else d["parts"]["early"].iloc[:0]
+
+    ivs = {"cap": cap_iv, "renew": ren_iv, "wait": ns_iv, "early": early_iv}
+    freed = pd.concat([iv[["date", "slot"]] for iv in ivs.values()]).drop_duplicates()
+    freed_full = fs.merge(freed, on=["date", "slot"])
+    people = {"cap": ready["heavy_ids"], "renew": members(r.booking_id), "wait": members(late.booking_id),
+              "early": set()}
+    grid = in_scope(d["grid"], scope)
+    return {
+        "hours": {k: hours(iv) for k, iv in ivs.items()},
+        "people": {k: len(v) for k, v in people.items()},
+        "people_all": len(set().union(*people.values())), "users": ready["people"],
+        "ready": ready, "renewals_cut": len(r), "late_groups": len(late), "noshow_sooner": len(ns),
+        "full_room_hours": len(fs) * ROOMS * SLOT / 60, "full_hours": len(fs) * SLOT / 60,
+        "open_slots": len(grid), "full_slots": int(grid.full.sum()), "freed_full": freed_full,
+    }
+
+
+def simulate(scope, cap, renew, wait, early):
+    """People limited and room time given back (room-hours in full half-hours) for one setting of the rules."""
+    return _simulate(tuple(scope["dates"]), scope["period"], int(cap), int(renew), int(wait), early or "off")
 
 
 # ============================================================================ 2. FIGURES
@@ -236,47 +303,30 @@ def _base(fig, height, **kw):
     return fig
 
 
-RULES = {
-    "cap": ("Weekly cap of {cap}", "used bookings over the cap that fall in full hours"),
-    "early": ("Release rooms when groups leave early", "time after an early check-out, in full hours"),
-    "renewal": ("No renewals while every room is taken", "renewal extensions that fall in full hours"),
-    "noshow": ("Release no-show rooms at the start time", "time no-show rooms sat empty before release"),
-}
-
-
-def compare_chart(r, cap):
-    keys = sorted(RULES, key=lambda k: r[k])
-    vals = [r[k] for k in keys]
-    top = max(vals)
-    share = [v / r["full_room_hours"] if r["full_room_hours"] else 0 for v in vals]
-    best = [v == top and v > 0 for v in vals]
-    fig = go.Figure(go.Bar(
-        y=[RULES[k][0].format(cap=cap) for k in keys], x=vals, orientation="h", width=0.6,
-        marker_color=[AMBER if bb else GREY for bb in best],
-        text=[f"<b>{v:,.0f} h</b> · {s:.0%}" for v, s in zip(vals, share)], textposition="outside",
-        cliponaxis=False, textfont=dict(color=[AMBER_INK if bb else INK for bb in best]),
-        customdata=[RULES[k][1] for k in keys],
-        hovertemplate="<b>%{y}</b><br>%{x:,.1f} room-hours = %{customdata}<extra></extra>"))
-    fig = _base(fig, 250, margin=dict(l=8, r=8, t=8, b=40))
-    fig.update_yaxes(showgrid=False)
-    fig.update_xaxes(gridcolor=HAIR, showgrid=True, rangemode="tozero", range=[0, top * 1.3 if top else 10],
-                     title=_axis_title("Room-hours freed in hours when all 14 rooms were taken"))
-    return fig
-
-
 # ============================================================================ 3. TEXT
 def tiles(scope):
     d = load()
-    g, b, x = in_scope(d["grid"], scope), in_scope(d["b"], scope), in_scope(d["x"], scope)
+    b, x = in_scope(d["b"], scope), in_scope(d["x"], scope)
     used = int(b.used.sum())
     not_in = int((x.cancel_type == "no_show").sum() + b.outcome.isin(["no_show", "not_checked_in"]).sum())
     return [
         ("Booking rate (checked in)", f"{booking_rate(scope['period'], DB, scope['start'], scope['end']):.0%}", "of open room-hours were used"),
         ("No-show rate", f"{not_in / max(used + not_in, 1):.1%}", f"{not_in:,} of {used + not_in:,} bookings not checked in"),
-        michael_tile(scope),                         # Rule 2's headline: average stay with a renewal beyond 2 h
-        ("Every room taken", f"{g.full.mean():.1%}" if len(g) else "–",
-         f"of open hours ({g.full.sum() * SLOT / 60:,.0f} h) had no free room"),
     ]
+
+
+def full_tile(r):
+    """'Every room taken': now, and at most with the rules set below (tile 3, follows every slider)."""
+    if not r["open_slots"]:
+        return "Every room taken", "–", "no open hours on these dates"
+    now = r["full_slots"] / r["open_slots"]
+    after = (r["full_slots"] - len(r["freed_full"])) / r["open_slots"]
+    if not r["full_slots"]:
+        return "Every room taken", "0%", "there was always a free room"
+    return ("Every room taken",
+            [html.Span(f"{now:.1%}", style={"color": "#999999", "textDecoration": "line-through", "fontWeight": 600,
+                                            "fontSize": "22px"}), " → ", html.Span(f"{after:.1%}", style={"color": PURPLE})],
+            f"at most, with the rules below · now {r['full_hours']:,.0f} h with no free room")
 
 
 def michael_card():
@@ -288,6 +338,7 @@ def michael_card():
     graph.children[0].children[0].style = {"height": f"{RULE_CHART_HEIGHT}px"}
     card.children.append(html.Details(style={"fontSize": "12px", "color": MUTED, "marginTop": "6px"}, children=[
         html.Summary("How Rule 2 is counted", style={"cursor": "pointer"}),
+        html.P(M_CAPTION, style={"margin": "4px 0 0", "lineHeight": 1.45}),
         html.P(RULE2_METHOD, style={"margin": "4px 0 0", "lineHeight": 1.45})]))
     return card
 
@@ -296,33 +347,6 @@ def subtitle(scope):
     d = load()
     b, x = in_scope(d["b"], scope), in_scope(d["x"], scope)
     return f"{name(scope, PERIODS)} · {len(b) + len(x):,} reservations · {int(b.used.sum()):,} used · 14 rooms"
-
-
-def considerations(scope, cap, cell, r):
-    where = f"{DAYS[cell['wd']]} {cell['hour']}:00 in {name(scope)}" if cell else name(scope)
-    if r["full_hours"] == 0:
-        return [html.Li([html.B("No new rule needed here. "),
-                         f"In {where}, all 14 rooms were never taken at the same time. "
-                         "A stricter rule would only turn students away."])]
-    tot = r["full_room_hours"]
-    d = load()
-    ns, gu = in_scope(d["ns"], scope), in_scope(d["gu"], scope)
-    early = gu[gu.kind == ENDED]
-    text = {
-        "cap": f"Weekly cap of {cap}: frees {r['cap']:,.0f} room-hours ({r['cap'] / tot:.0%}). It limits the few "
-               "people who book most; a group meeting twice a week is never affected by a cap of 2 or more.",
-        "early": f"Release rooms on early check-out: {r['early']:,.0f} room-hours ({r['early'] / tot:.0%}). "
-                 + (f"Only {early.rebooked.mean():.0%} of rooms left early were used again; ask the library whether "
-                    "the system frees them for others." if len(early) else ""),
-        "renewal": f"No renewals while full: {r['renewal']:,.0f} room-hours ({r['renewal'] / tot:.0%}). "
-                   "Groups lose extra time exactly when they study hardest.",
-        "noshow": f"Faster no-show release: at most {r['noshow']:,.0f} room-hours ({r['noshow'] / tot:.0%}). "
-                  + (f"Rooms are already released after a median {ns.held.median():.0f} min and "
-                     f"{ns.rebooked.mean():.0%} are rebooked." if len(ns) else ""),
-    }
-    order = sorted(text, key=lambda k: -r[k])
-    return [html.Li(text[k], style={"marginBottom": "6px", "fontWeight": 600 if i == 0 else 400})
-            for i, k in enumerate(order)]
 
 
 # ============================================================================ 4. APP
@@ -371,6 +395,121 @@ def rule_card(kicker, title, hero_ids, body, caption_id):
         html.P(id=caption_id, style=CAPTION)])
 
 
+def badge(numbers, text=None):
+    """A purple chip: this card follows the rule sliders with these numbers."""
+    dots = [html.Span(n, style={"background": "white", "color": PURPLE, "borderRadius": "50%", "width": "18px",
+                                "height": "18px", "display": "inline-flex", "alignItems": "center",
+                                "justifyContent": "center", "fontSize": "11px", "marginRight": "4px"})
+            for n in numbers]
+    return html.Span(dots + ([text] if text else []), style={
+        "background": PURPLE, "color": "white", "fontSize": "11.5px", "fontWeight": 600,
+        "padding": "3px 9px 3px 4px" if text else "3px 0 3px 4px",
+        "borderRadius": "14px", "display": "inline-flex", "alignItems": "center", "whiteSpace": "nowrap"})
+
+
+def linked(card, numbers, text, where=None):
+    """A card with a chip (top-right by default) that names the sliders it follows."""
+    return html.Div(style={"position": "relative", "minWidth": 0, "display": "flex", "flexDirection": "column"},
+                    children=[html.Div(badge(numbers, text), style={"position": "absolute", "zIndex": 2,
+                                                                     **(where or {"top": "-10px", "right": "14px"})}),
+                              html.Div(card, className="linked-inner",
+                                       style={"flex": "1", "display": "flex", "flexDirection": "column"})])
+
+
+DECIDE_COLS = {"display": "grid", "gridTemplateColumns": "minmax(220px, 1.1fr) minmax(220px, 1fr) 1.2fr 1.2fr",
+               "gap": "28px", "alignItems": "center"}
+
+
+def rule_row(n, rule, name, desc, setting):
+    """One rule (ids end in n; the chip shows the Rule card it belongs to): name, its slider or switch,
+    people limited and room time given back (both filled by the callback)."""
+    return html.Div(style={**DECIDE_COLS, "padding": "12px 0", "borderTop": f"1px solid {HAIR}"}, children=[
+        html.Div([html.Div([badge([rule]), html.Span(name, style={"marginLeft": "8px"}),
+                            html.Span(" ⓘ", title=desc, style={"color": MUTED, "cursor": "help", "fontWeight": 400})],
+                           style={"fontSize": "15px", "fontWeight": 700, "display": "flex", "alignItems": "center"})]),
+        html.Div([html.Div(id=f"lab-{n}", style={"fontSize": "14px", "fontWeight": 700, "marginBottom": "2px"}),
+                  setting, html.Div(id=f"now-{n}", style={"fontSize": "12px", "color": AMBER_INK})]),
+        html.Div(id=f"people-{n}"),
+        html.Div(id=f"hours-{n}"),
+    ])
+
+
+def hbar(value, top, color, label, ink, pattern=None, sub=None):
+    """A labelled horizontal bar in a table cell (width relative to the largest value in its column)."""
+    width = f"{max(value / top * 70, 0.8) if top else 0.8:.1f}%"
+    bar = html.Div(style={"height": "20px", "width": width, "background": pattern or color, "borderRadius": "4px",
+                          "flex": "none"})
+    return html.Div([html.Div([bar, html.Span(label, style={"fontSize": "14px", "fontWeight": 700, "color": ink,
+                                                          "whiteSpace": "nowrap"})],
+                              style={"display": "flex", "alignItems": "center", "gap": "8px"}),
+                     html.Div(sub, style={"fontSize": "12px", "color": MUTED, "marginTop": "3px"}) if sub else None])
+
+
+def split_bar(one, multi, top, label, sub):
+    """The cap's people bar: solid grey = always the same group, striped = 2 or more groups."""
+    w = lambda v: f"{v / top * 70:.1f}%" if top else "0%"
+    stripes = "repeating-linear-gradient(135deg, #B9B6AC 0 3px, #ECEAE3 3px 8px)"
+    bars = html.Div([html.Div(style={"width": "100%" if not multi else f"{one / max(one + multi, 1) * 100:.1f}%",
+                                     "background": GREY}),
+                     html.Div(style={"flex": "1", "background": stripes})],
+                    style={"display": "flex", "height": "20px", "width": w(max(one + multi, 0.01)), "minWidth": "6px",
+                           "borderRadius": "4px", "overflow": "hidden", "flex": "none"})
+    return html.Div([html.Div([bars, html.Span(label, style={"fontSize": "14px", "fontWeight": 700,
+                                                             "whiteSpace": "nowrap"})],
+                              style={"display": "flex", "alignItems": "center", "gap": "8px"}),
+                     html.Div(sub, style={"fontSize": "12px", "color": MUTED, "marginTop": "3px"})])
+
+
+def total_box(id_value, id_note, label, bg, color):
+    return html.Div(style={"flex": "1", "background": bg, "borderRadius": "10px", "padding": "10px 16px",
+                           "minWidth": "260px"}, children=[
+        html.Div(label, style={"fontSize": "13px", "color": MUTED}),
+        html.Div([html.Span(id=id_value, style={"fontSize": "34px", "fontWeight": 700, "color": color}),
+                  html.Span(id=id_note, style={"fontSize": "14px", "color": "#555", "marginLeft": "8px"})])])
+
+
+def decide_card():
+    """DECIDE: one slider or switch per rule; the cards above with the same number follow it."""
+    slider = lambda i, lo, hi, step, marks: dcc.Slider(id=i, min=lo, max=hi, step=step, value=RULE_DEFAULTS[i[5:]],
+                                                       marks=marks, updatemode="mouseup", allow_direct_input=False)
+    return html.Div(style=CARD, children=[
+        html.Div(style={"display": "flex", "justifyContent": "space-between", "gap": "12px", "flexWrap": "wrap"}, children=[
+            html.Div([html.P(id="decide-kicker", style=KICKER),
+                      html.H2("Set each rule and see who it affects and how much room time it gives back",
+                              style={**H2, "margin": "0 0 2px"}),
+                      html.Div("Numbers match the Rule cards below",
+                               style={"fontSize": "13px", "color": AMBER_INK, "fontWeight": 600})]),
+            html.Div([html.Span(id="focus", style={"fontSize": "13px", "color": MUTED, "marginRight": "8px"}),
+                      html.Button("Show all hours", id="clear", n_clicks=0)], style={"alignSelf": "flex-start"}),
+        ]),
+        html.Div(style={"display": "flex", "gap": "14px", "margin": "12px 0 8px", "flexWrap": "wrap"}, children=[
+            total_box("total-hours", "total-hours-note", "Extra room time when every room is booked",
+                      "#f6eef7", PURPLE),
+            total_box("total-people", "total-people-note", "People limited by at least one rule", "#f7f6f2", INK),
+        ]),
+        html.Div(style={**DECIDE_COLS, "fontSize": "12.5px", "color": MUTED, "fontWeight": 600, "padding": "4px 0"},
+                 children=[html.Div("Rule"), html.Div("Setting"), html.Div("People limited"),
+                           html.Div("Room time given back")]),
+        # same order and numbers as the Rule cards above: Rule 1 (Kelly) has two settings, then Rule 2, Rule 3
+        rule_row(4, "1", "Release rooms left early", "Free the room when a group checks out 15+ min early",
+                 dcc.RadioItems(id="rule-early", value=RULE_DEFAULTS["early"], inline=True,
+                                options=[{"label": " On", "value": "on"}, {"label": " Off", "value": "off"}],
+                                labelStyle={"marginRight": "16px", "fontSize": "14px"})),
+        rule_row(3, "1", "No-show wait", "Minutes before an empty booked room is released",
+                 slider("rule-wait", 5, 20, 5, {i: str(i) for i in range(5, 21, 5)})),
+        rule_row(2, "2", "Longest renewal", "Max extra time a booking can renew for",
+                 slider("rule-renew", 0, 120, 30, {i: str(i) for i in range(0, 121, 30)})),
+        rule_row(1, "3", "Booking cap per person", "Max bookings a person can join",
+                 slider("rule-cap", 1, 15, 1, {i: str(i) for i in (1, 5, 10, 15)})),
+        html.Details([html.Summary("How it's counted", style={"cursor": "pointer"}), html.P(["Room time counts only half-hours when all 14 rooms were booked, so every rule has the same base; "
+                "it is the most a rule could give to other students · each member of a booking counts once · "
+                "a person limited by two rules is counted once in the total", html.Br(),
+                "Booking cap: regular weeks per week (Sun–Sat), other periods per period and semester · a group = the "
+                "same 3 people · No-show wait: bookings that ended early have no check-in time, so the people count "
+                "is a minimum"], style={"margin": "4px 0 0"})], style=CAPTION),
+    ])
+
+
 def control(label, child):
     """A header control with its small label above it."""
     return html.Label(style={"display": "grid", "gap": "2px", "fontSize": "11px", "opacity": .95}, children=[label, child])
@@ -386,7 +525,8 @@ def week_pick(pick_id, label):
 
 app = Dash(__name__, title="Discussion rooms · real data (Team 05)")
 server = app.server
-app.index_string = app.index_string.replace("</head>", f"<style>body{{margin:0;background:{PAGE}}}</style></head>")
+app.index_string = app.index_string.replace(
+    "</head>", f"<style>body{{margin:0;background:{PAGE}}} .linked-inner > * {{flex: 1 1 auto}}</style></head>")
 
 app.layout = html.Div(style={"fontFamily": FONT, "color": INK}, children=[
     dcc.Store(id="cell"),
@@ -397,10 +537,7 @@ app.layout = html.Div(style={"fontFamily": FONT, "color": INK}, children=[
                                  "boxShadow": "0 2px 6px rgba(0, 0, 0, .15)"}, children=[
         html.Div(style={"display": "flex", "justifyContent": "space-between", "gap": "20px", "flexWrap": "wrap"}, children=[
             html.Div([
-                html.Div(html.Span("WHICH BOOKING RULES SHOULD CHANGE, AND WHEN? · DISCUSSION ROOMS · ACADEMIC YEAR 114 (114-1 & 114-2)",
-                                   style={"letterSpacing": ".12em", "opacity": .85}),
-                         style={"fontSize": "13px"}),
-                html.Div(style={"display": "flex", "alignItems": "baseline", "gap": "18px", "marginTop": "4px"}, children=[
+                html.Div(style={"display": "flex", "alignItems": "baseline", "gap": "18px", "marginTop": "2px"}, children=[
                     html.H1("NTHU Main Library", style={"fontSize": "27px", "margin": 0}),
                     html.Span(id="subtitle", style={"fontSize": "13px", "opacity": .95}),
                 ]),
@@ -420,58 +557,35 @@ app.layout = html.Div(style={"fontFamily": FONT, "color": INK}, children=[
                     week_pick("weeks-after", "Add weeks after"),
                 ]),
                 # the dates the numbers use, right under the menus that set them
-                html.Div(id="dates-label", style={"fontSize": "12px", "opacity": .9, "textAlign": "right",
-                                                  "maxWidth": "760px", "lineHeight": 1.35}),
+                html.Span("ⓘ Dates used", id="dates-label", style={"fontSize": "12px", "opacity": .9, "cursor": "help",
+                                                                   "borderBottom": "1px dotted white"}),
             ]),
         ]),
     ]),
-    # first screen = numbers + heatmap + the three rules: at least the window's height minus the header, and the
-    # heatmap takes the space left, so the screen ends right below the three rule cards on any window size
-    html.Div(style={"minHeight": "calc(100vh - var(--header-h, 96px))", "display": "flex", "flexDirection": "column"},
-             children=[
-    html.Div(style={**PAGE_BOX, "flex": "1 0 auto", "padding": "10px 32px"}, children=[
-        # numbers stacked beside the heatmap; this row grows with the window
+    # top to bottom, the way the filters act: header (period) -> numbers + rule settings -> heatmap -> the 3 rules
+    html.Div(style={**PAGE_BOX, "padding": "10px 32px 32px"}, children=[
+        # 1. the numbers beside the rule settings (the sliders drive everything below them)
         html.Div(style={"display": "grid", "gap": "10px", "gridTemplateColumns": "300px minmax(0, 1fr)",
-                        "flex": "1 0 auto", "minHeight": "340px"}, children=[
-            html.Div(style={"display": "flex", "flexDirection": "column", "gap": "10px"},
-                     children=[tile(i) for i in range(4)]),
-            ivy_layout(),
-        ]),
-
-        html.Div(style={"display": "grid", "gap": "10px", "gridTemplateColumns": "repeat(auto-fit, minmax(440px, 1fr))",
                         "alignItems": "stretch"}, children=[
-            kelly_layout(),
-            michael_card(),
-            ready_layout(),
+            html.Div(style={"display": "flex", "flexDirection": "column", "gap": "10px"},
+                     children=[tile(i) for i in (0, 1, 3)]),
+            decide_card(),
         ]),
-    ]),
-    ]),
-
-    html.Div(style={**PAGE_BOX, "padding": "0 32px 32px"}, children=[
-
-        html.Div(style=CARD, children=[
-            html.P("COMPARE THE RULES ON ONE UNIT", style=KICKER),
-            html.H2("Which rule gives back the most room time when students cannot get a room?", style=H2),
-            html.Div(style={"display": "flex", "alignItems": "center", "gap": "10px", "flexWrap": "wrap",
-                            "margin": "2px 0 6px"}, children=[
-                html.Span(id="focus", style={"fontSize": "15px", "color": MUTED}),
-                html.Button("Show all full hours", id="clear", n_clicks=0),
-            ]),
-            html.Div(style={"display": "grid", "gridTemplateColumns": "repeat(auto-fit, minmax(440px, 1fr))",
-                            "gap": "26px", "alignItems": "start"}, children=[
-                dcc.Graph(id="compare", config=GRAPH),
-                html.Div([html.P("What to consider", style={"fontWeight": 700, "margin": "4px 0 8px", "fontSize": "16px"}),
-                          html.Ol(id="consider", style={"margin": 0, "paddingLeft": "20px", "fontSize": "14px",
-                                                        "lineHeight": 1.55})]),
-            ]),
-            html.P("Each rule's bookings are counted only inside the half-hours when all 14 rooms were taken, so the "
-                   "rules share one base. It is the most a rule could give to other students.", style=CAPTION),
+        # 2. when are rooms busiest? Ivy's heatmap, full width
+        html.Div(linked(ivy_layout(), ["1", "2", "3"], None, {"top": "14px", "left": "260px"}),
+                 style={"display": "flex", "flexDirection": "column"}),
+        # 3. the three rules, same width and height
+        html.Div(style={"display": "grid", "gap": "10px", "gridTemplateColumns": "repeat(3, minmax(0, 1fr))",
+                        "alignItems": "stretch"}, children=[
+            linked(kelly_layout(), ["1"], None),
+            linked(michael_card(), ["2"], None),
+            linked(ready_layout(cap_control=False), ["3"], None),
         ]),
     ]),
 ])
 
 
-@app.callback(Output("scope", "data"), Output("dates-label", "children"),
+@app.callback(Output("scope", "data"), Output("dates-label", "title"),
               Input("period", "value"), Input("weeks-before", "value"), Input("weeks-after", "value"))
 def update_scope(period, before, after):
     return make_scope(period, -(before or 0), after or 0)        # Ivy's offsets: negative start = earlier
@@ -487,7 +601,7 @@ def pick_cell(click, _n, _p, current):
 
 
 @app.callback([Output("subtitle", "children")] +
-              [Output(f"t{i}-{k}", "children") for i in range(4) for k in ("title", "value", "note")],
+              [Output(f"t{i}-{k}", "children") for i in range(2) for k in ("title", "value", "note")],
               Input("scope", "data"))
 def update_period(scope):
     return [subtitle(scope)] + [v for tl in tiles(scope) for v in tl]
@@ -495,20 +609,117 @@ def update_period(scope):
 
 
 
-@app.callback(Output("compare", "figure"), Output("consider", "children"), Output("focus", "children"),
-              Output("clear", "style"),
-              Input("scope", "data"), Input("ready-cap", "value"), Input("cell", "data"))
-def update_compare(scope, cap, cell):
-    r = rule_hours(scope, cap, cell)
-    where = f"{DAYS[cell['wd']]} {cell['hour']}:00 in {name(scope)}" if cell else f"All of {name(scope)}"
-    focus = f"{where}: every room was taken for {r['full_hours']:,.1f} hours = {r['full_room_hours']:,.0f} room-hours"
+SLIDERS = [Input("rule-cap", "value"), Input("rule-renew", "value"), Input("rule-wait", "value"),
+           Input("rule-early", "value")]
+
+
+@app.callback([Output("decide-kicker", "children"), Output("total-hours", "children"),
+               Output("total-hours-note", "children"), Output("total-people", "children"),
+               Output("total-people-note", "children")]
+              + [Output(f"{k}-{n}", "children") for n in range(1, 5) for k in ("lab", "now", "people", "hours")]
+              + [Output(f"t3-{k}", "children") for k in ("title", "value", "note")],
+              Input("scope", "data"), *SLIDERS)
+def update_decide(scope, cap, renew, wait, early):
+    r = simulate(scope, cap, renew, wait, early)
+    h, p, ready = r["hours"], r["people"], r["ready"]
+    total = sum(h.values())
+    base = r["full_room_hours"]
+    unit = unit_text(scope["period"])
+    top_p = max(max(p.values()), 1)
+    top_h = max(max(h.values()), 1)
+    hours_bar = lambda v: hbar(v, top_h, AMBER, f"{v:,.1f} h", AMBER_INK)
+    people_bar = lambda v, sub=None: hbar(v, top_p, GREY, f"{v:,} {'person' if v == 1 else 'people'}", INK, sub=sub)
+    rows = [
+        # 1. booking cap
+        f"{cap} {unit}",
+        "",
+        split_bar(ready["heavy_one"], ready["heavy_multi"], top_p, f"{p['cap']:,} people",
+                  [f"{ready['heavy_one']:,} always the same group · ",
+                   html.B(f"{ready['heavy_multi']:,} with 2+ groups"), " (may book for classmates)"]),
+        hours_bar(h["cap"]),
+        # 2. renewal limit
+        f"{renew} min" if renew else "No renewals",
+        f"Current rule: {RENEW_NOW} min",
+        people_bar(p["renew"], f"{r['renewals_cut']:,} renewals cut short" if p["renew"] else "no renewal is cut"),
+        hours_bar(h["renew"]),
+        # 3. no-show wait
+        f"{wait} min",
+        f"Now: about {WAIT_NOW} min (median)",
+        people_bar(p["wait"], f"at least {r['late_groups']:,} late groups would lose the room"),
+        hours_bar(h["wait"]),
+        # 4. early release
+        "On" if early == "on" else "Off",
+        "",
+        html.Span("No one is limited", style={"fontSize": "14px", "color": MUTED}),
+        hours_bar(h["early"]),
+    ]
+    kicker = f"DECIDE THE RULES · {name(scope, PERIODS).upper()}"
+    note_h = (f"of {base:,.0f} room-hours ({total / base:.0%})" if base
+              else "every room was never taken at the same time here")
+    return [kicker, f"{total:,.0f} h", note_h, f"{r['people_all']:,}",
+            f"of {r['users']:,} people who used a room ({r['people_all'] / max(r['users'], 1):.0%})"] \
+        + rows + list(full_tile(r))
+
+
+@app.callback(Output("focus", "children"), Output("clear", "style"), Input("cell", "data"))
+def update_focus(cell):
     style = {"fontSize": "13px", "padding": "3px 10px", "borderRadius": "6px", "cursor": "pointer",
              "border": "1px solid #ccc", "background": "white", "display": "inline-block" if cell else "none"}
-    return compare_chart(r, cap), considerations(scope, cap, cell, r), focus, style
+    text = (f"Rules 1 and 2 show only {DAYS[cell['wd']]} {cell['hour']}:00 (clicked in the heatmap)" if cell else "")
+    return text, style
 
 
-register_ivy_callbacks(app, db_path=DB, cell_id="cell", scope_id="scope")
-register_kelly_callbacks(app, db_path=DB, cell_id="cell", scope_id="scope")
+# Ivy's heatmap, drawn by her make_figure; outlines show the full hours the rules below would free
+@app.callback(Output("ivy-heatmap", "figure"), Input("scope", "data"), Input("ivy-metric", "value"),
+              Input("cell", "data"), *SLIDERS)
+def update_ivy(scope, metric, cell, cap, renew, wait, early):
+    fig = ivy_figure(scope["period"], metric, cell, True, DB, scope["start"], scope["end"])
+    r = simulate(scope, cap, renew, wait, early)
+    full = full_slots(scope).assign(freed=False)
+    if len(full):
+        freed = r["freed_full"].assign(f=True)
+        full = full.merge(freed, on=["date", "slot"], how="left")
+        full["freed"] = full.f.fillna(False).astype(bool)
+        full["wd"], full["hour"] = pd.to_datetime(full.date).dt.dayofweek, full.slot // 60
+        cells = full.groupby(["wd", "hour"]).agg(n=("slot", "size"), left=("freed", lambda v: int((~v).sum())))
+        for (wd, hour), c in cells.iterrows():
+            row = hour - HOURS[0]
+            done = c.left == 0
+            color = AMBER if done else INK
+            fig.add_shape(type="rect", x0=wd - .47, x1=wd + .47, y0=row - .44, y1=row + .44,
+                          line=dict(color=color, width=3))
+            text = (f"{c.n * SLOT / 60:g} h → 0" if done else f"still full {c.left * SLOT / 60:g} h")
+            fig.add_annotation(x=wd + .45, y=row, text=f"<b>{text}</b>", showarrow=False, xanchor="right",
+                               font=dict(size=10.5, color=AMBER_INK if done else INK), bgcolor="white",
+                               borderpad=1)
+    fig.add_annotation(xref="paper", yref="paper", x=0, y=1.0, yanchor="bottom", xanchor="left", showarrow=False,
+                       align="left", font=dict(size=11, color=MUTED), yshift=4,
+                       text=f"<span style='color:{AMBER_INK}'><b>Amber</b></span> = full hours the rules free "
+                            "(before → after) · <b>black</b> = still full")
+    fig.update_layout(margin=dict(t=34))
+    return fig
+
+
+# Kelly's Rule 1, drawn by her rule1_outputs; switch 4 greys out her amber row, slider 3 adds a line
+@app.callback(Output("kelly-chart", "figure"), Output("kelly-hero", "children"), Output("kelly-note", "children"),
+              Output("kelly-cap", "children"), Output("kelly-where", "children"),
+              Input("scope", "data"), Input("cell", "data"), *SLIDERS)
+def update_kelly(scope, cell, cap, renew, wait, early):
+    fig, hero, note, caption, where = rule1_outputs(scope["period"], cell, DB, linked=True, dates=scope["dates"])
+    if early != "on":                                      # the rule is off: her amber bar turns grey
+        solid, light = fig.data[0], fig.data[1]
+        solid.marker.color = [K_GREY_SOLID if c == AMBER else c for c in solid.marker.color]
+        light.marker.color = [K_GREY_LIGHT if c == K_AMBER_LIGHT else c for c in light.marker.color]
+        light.textfont.color = [INK for _ in light.textfont.color]
+    r = simulate(scope, cap, renew, wait, early)
+    extra = [badge(["1"]), " ", html.B(f"No-show wait {wait} min: "),
+             f"{r['noshow_sooner']:,} no-show room{'s' if r['noshow_sooner'] != 1 else ''} released sooner than now"]
+    if early != "on":
+        extra += [html.Br(), badge(["1"]), " Early release is off, so rooms left early are shown in grey"]
+    how = html.Details([html.Summary("How Rule 1 is counted", style={"cursor": "pointer"}),
+                        html.P(caption, style={"margin": "4px 0 0", "lineHeight": 1.45})], style={"marginTop": "4px"})
+    return fig, hero, note, [html.Span(extra), how], where.replace(" · click a heatmap cell to narrow", "")
+
 
 # Rule 2: Michael's own functions on the dashboard's dates (his register_michael_callbacks filters by the
 # database's period_type and has no week offsets; this does the same with the page's dates and periods.py)
@@ -547,17 +758,24 @@ def michael_switch_pane(tab):
               Output("michael-note", "children"), Output("michael-cap", "children"),
               Output("michael-chart", "figure"), Output("michael-table", "children"),
               Output("michael-table-foot", "children"),
-              Input("scope", "data"), Input("cell", "data"))
-def update_michael(scope, cell):
+              Input("scope", "data"), Input("cell", "data"), Input("rule-renew", "value"))
+def update_michael(scope, cell, renew):
     s = michael_summarise(michael_scope(scope), None, cell)
     t = michael_texts(s, scope["period"], cell)
     where = (f"{name(scope, PERIODS)} · only {M_DAYS[cell['wd']]} {cell['hour']}:00 (clicked in the heatmap)" if cell
-             else f"{name(scope, PERIODS)} · all hours · click a heatmap cell to narrow")
+             else f"{name(scope, PERIODS)} · all hours")
     foot = ("Per day is shown for all hours only (one hour has too few renewals)" if cell else
             "Per day = renewals ÷ days the library was open")
     fig = michael_chart(s, michael_empty_reason(scope["period"], cell, MICHAEL_HOURS))
     fig.update_layout(height=RULE_CHART_HEIGHT)         # Michael's chart, only shorter to fit the screen
-    return (where, t["hero"], t["note"], t["cap"], fig,
+    # slider 2: stays longer than 2 h + the renewal limit would be cut short -> amber ("where a rule applies")
+    if fig.data:
+        cut = {b[0] for b in M_BINS[1:] if b[1] >= 120 + int(renew)}
+        fig.data[0].marker.color = [AMBER if y in cut else c for y, c in zip(fig.data[0].y, fig.data[0].marker.color)]
+    cap = [badge(["2"]), " ",
+           (f"Renewal limit {renew} min: stays over {hm_short(120 + int(renew))} are amber, they would be cut short"
+            if int(renew) < RENEW_NOW else "Renewal limit as now (2 h): no stay is cut short")]
+    return (where, t["hero"], t["note"], cap, fig,
             michael_table(michael_table_rows(MICHAEL, MICHAEL_DAYS, cell), scope["period"]), foot)
 
 
@@ -567,22 +785,23 @@ def michael_tile(scope):
     return "Average stay with renewal", michael_hm(s["mean"]), f"{michael_plural(s['renewed'], 'renewal')} beyond 2 h"
 
 
-# Rule 3: Ready's own functions on the dashboard's dates (her register_ready_callbacks filters by period_type)
+def hm_short(minutes):
+    h, m = divmod(int(minutes), 60)
+    return f"{h} h" + (f" {m} min" if m else "")
+
+
+# Rule 3: Ready's card on the dashboard's dates; its cap is slider 1
 READY = load_participation(DB)
 
 
-@lru_cache(maxsize=128)
-def ready_summary(dates, cap):
-    return weekly_cap_summary(READY[READY.date.isin(dates)], cap)
-
-
-@app.callback(Output("ready-freed", "children"), Output("ready-chart", "figure"),
-              Input("scope", "data"), Input("ready-cap", "value"))
+@app.callback(Output("ready-body", "children"), Output("ready-where", "children"),
+              Input("scope", "data"), Input("rule-cap", "value"))
 def update_ready(scope, cap):
-    r = ready_summary(tuple(scope["dates"]), cap)
-    fig = build_figure(r["dist"], cap)
-    fig.update_layout(height=RULE_CHART_HEIGHT + 10)       # Ready's chart, only shorter to fit the screen
-    return f"{r['over_share']:.0f}%", fig
+    s = cap_summary(_cap_ranks(tuple(scope["dates"]), scope["period"] == "regular"), int(cap))
+    where = (f"{name(scope, PERIODS)} · " + ("counted per week (Sun–Sat)" if scope["period"] == "regular"
+                                              else "each semester counted separately"))
+    return ready_card(s, int(cap), unit_text(scope["period"])), where
+
 
 if __name__ == "__main__":
     app.run(debug=False, port=8070)

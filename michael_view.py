@@ -7,12 +7,15 @@ Counted  : renewals whose total booked time (first booking + renewal) is MORE th
            length of the first booking. A 30-min booking renewed for 30 min (1 h in total) is left out:
            it never reached the 2-hour limit.
 Metric   : time used = check-out time - booked start time (average)
-Chart    : renewals by time used (horizontal bars, same form as Rule 1)
-Switch   : This period (chart) / All periods (table), in the same space, so the card keeps its height.
+Chart    : renewals that used the room 2 h or more, by time used, as a SHARE of them (horizontal bars, same
+           form as Rule 1). Left before 2 h (Rule 1 has rooms left early) and no check-out are not drawn (12/18).
+           Amber = stays the dashboard's renewal limit would cut short, grey = the rest (no purple, 12/18).
+Switch   : This period (chart) / All periods (a table: renewals, rate, per open day, average time),
+           in the same space, so the card keeps its height.
            The table shows renewals per OPEN DAY, not a rate: breaks have the highest renewal rate, partly because
            so few bookings are made, but per open day they have the fewest renewals.
 Filters  : academic period - the team's shared dropdown (periods from periods.py); time slot - the heatmap's clicked cell (optional)
-Colours  : NTHU purple #6D2077 = booking data, grey #D3D1C7 = other (team design)
+Colours  : amber #E39B2B = where a rule applies, grey = other (team design, 12/18)
 Data     : team05_real.db (REAL, de-identified library data: keep it out of the public repo).
            Also runs on the synthetic data/team05.db, so app.py works without the real data.
 
@@ -211,32 +214,72 @@ def michael_kpi(period, db_path=DEFAULT_DB):
 # 3. Chart, texts and table
 # ---------------------------------------------------------------------------
 PURPLE, GREY, INK, MUTED = "#6D2077", "#D3D1C7", "#1a1a1a", "#666666"
+AMBER, AMBER_INK, GREY_SOLID, HAIR = "#E39B2B", "#8A5300", "#A8A59B", "#ebebeb"     # same as Rule 1 (12/18)
 FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"   # same as the team
 
 
-def build_chart(s, reason="No renewals beyond 2 h here"):
-    """Renewals by time used. The bars add up to all the renewals counted."""
+def build_chart(s, reason="No renewals beyond 2 h here", limit=None):
+    """Renewals that used the room 2 h or more, by time used, as a share of them (same form as Rule 1).
+    Left before 2 h (Rule 1 shows rooms left early) and no check-out (time unknown) are left out (12/18).
+    limit = the dashboard's renewal limit in minutes: bars beyond 2 h + limit are amber (they would be cut short)."""
     fig = go.Figure()
     fig.update_layout(height=CHART_H, showlegend=False, plot_bgcolor="#ffffff", paper_bgcolor="#ffffff", bargap=0.35,
                       font=dict(family=FONT, size=12, color=MUTED), margin=dict(l=10, r=10, t=6, b=36),
                       hoverlabel=dict(bgcolor="white", font=dict(family=FONT, size=13, color=INK)))
-    if not s["renewed"]:
+    bins, counts = BINS[1:], s["counts"][1:]
+    total = sum(counts)
+    if not total:
         fig.add_annotation(text=reason, showarrow=False, x=0.5, y=0.5, xref="paper",
                            yref="paper", font=dict(size=14))
         return fig.update_xaxes(visible=False).update_yaxes(visible=False)
-    names, counts = [b[0] for b in BINS] + [NO_CHECKOUT], s["counts"] + [s["renewed"] - s["known"]]
-    share = [c / s["renewed"] * 100 for c in counts]
-    hover = {BINS[0][0]: "Booked more than 2 h, but left before 2 h", NO_CHECKOUT: "Nobody checked out: time used unknown"}
+    names = [b[0] for b in bins]
+    share = [c / total for c in counts]
+    cut = [limit is not None and hi > LIMIT + limit + 1 for _, lo, hi in bins]
     fig.add_trace(go.Bar(
-        x=counts, y=names, orientation="h",
-        marker=dict(color=[PURPLE] * len(BINS) + [GREY], cornerradius=3),
-        text=[f"<b>{c:,}</b> · {p:.0f}%" for c, p in zip(counts, share)],
-        textposition="outside", textfont=dict(size=12, color=INK), cliponaxis=False, hoverinfo="text",
-        hovertext=[f"<b>{hover.get(n, 'Used the room ' + n)}</b><br>{c:,} of {s['renewed']:,} renewals ({p:.1f}%)"
+        x=share, y=names, orientation="h", width=.62,
+        marker=dict(color=[AMBER if c else GREY_SOLID for c in cut], cornerradius=4),
+        text=[f"{p:.0%} · {c:,}" for c, p in zip(counts, share)],
+        textposition="outside", textfont=dict(size=12, color=[AMBER_INK if c else INK for c in cut]),
+        cliponaxis=False, hoverinfo="text",
+        hovertext=[f"<b>Used the room {n}</b><br>{c:,} of {total:,} renewals ({p:.1%})"
                    for n, c, p in zip(names, counts, share)]))
-    fig.update_xaxes(title=dict(text="Renewals", font=dict(size=12)), gridcolor="#eeeeee", zeroline=False,
-                     tickformat=",", range=[0, max(counts) * 1.28], nticks=5,
-                     **({"dtick": 1} if max(counts) < 5 else {}))
+    fig.update_xaxes(title=dict(text="Share of renewals that used the room 2 h or more", font=dict(size=12)),
+                     gridcolor=HAIR, zeroline=False, tickformat=".0%", range=[0, max(share) * 1.35], nticks=5)
+    return fig.update_yaxes(categoryorder="array", categoryarray=names[::-1], showgrid=False, automargin=True,
+                            ticksuffix="  ")
+
+
+def mean_with_limit(df, period, limit=None, dates=None):
+    """Average time used by renewals beyond 2 h; with a renewal limit (minutes), each stay counts only up to
+    2 h + the limit, so the number matches the limit set on the dashboard. limit=None: as now."""
+    d = df[df["date"].isin(dates)] if dates is not None else (
+        df if period in (None, "all") else df[df["period_type"] == period])
+    used = d.loc[d["long"], "used"].dropna()
+    if limit is not None:
+        used = used.clip(upper=LIMIT + limit)
+    return used.mean() if len(used) else None
+
+
+def all_periods_chart(df, days, selected=None):
+    """All periods: renewals beyond 2 h as a share of checked-in bookings (bar), and per open day (label)."""
+    rows = []
+    for p, name in PERIODS.items():
+        s, d = summarise(df, p), days.get(p, 0)
+        rows.append((f"<b>{name}</b>" if p == selected else name, (s["rate"] or 0) / 100,
+                     s["renewed"] / d if d else 0, s["renewed"]))
+    names = [r[0] for r in rows]
+    fig = go.Figure(go.Bar(
+        y=names, x=[r[1] for r in rows], orientation="h", width=.62,
+        marker=dict(color=GREY_SOLID, cornerradius=4),
+        text=[f"{r[1]:.0%} · {r[2]:.1f} a day" for r in rows], textposition="outside", cliponaxis=False,
+        textfont=dict(size=12, color=INK), hoverinfo="text",
+        hovertext=[f"{n}: {r[3]:,} renewals beyond 2 h ({r[1]:.1%} of checked-in bookings), {r[2]:.1f} per open day"
+                   for n, r in zip(names, rows)]))
+    fig.update_layout(height=CHART_H, showlegend=False, plot_bgcolor="#ffffff", paper_bgcolor="#ffffff",
+                      font=dict(family=FONT, size=12, color=MUTED), margin=dict(l=10, r=10, t=6, b=36))
+    fig.update_xaxes(title=dict(text="Renewal rate (share of checked-in bookings)", font=dict(size=12)),
+                     gridcolor=HAIR, zeroline=False, tickformat=".0%",
+                     range=[0, max(r[1] for r in rows) * 1.6 or 0.1], nticks=5)
     return fig.update_yaxes(categoryorder="array", categoryarray=names[::-1], showgrid=False, automargin=True,
                             ticksuffix="  ")
 
@@ -264,6 +307,7 @@ def table_rows(df, days, cell=None):
     for p, name in PERIODS.items():
         s, d = summarise(df, p, cell), days.get(p, 0)
         rows.append({"key": p, "period": name, "days": f"{d:,}", "count": f"{s['renewed']:,}",
+                     "rate": f"{s['rate']:.0f}%" if s["rate"] is not None else "–",
                      "per_day": "–" if cell or not d else f"{s['renewed'] / d:.1f}", "mean": hm(s["mean"])})
     return rows
 
@@ -290,11 +334,12 @@ CAPTION = {"fontSize": "13px", "color": MUTED, "margin": "6px 0 0"}
 PANE = {"gridArea": "1 / 1", "minWidth": 0}            # chart and table share one grid cell
 HIDDEN = {"visibility": "hidden"}                      # hidden but keeps its space: the card never changes height
 TABS = {"chart": "This period", "table": "All periods"}
+TABLE_FOOT = "Rate = ÷ checked-in bookings · per day = ÷ open days"
 CELL = {"padding": "6px 8px 6px 0", "borderBottom": "1px solid #eeeeee", "textAlign": "left", "whiteSpace": "nowrap"}
 
 
-TABLE_COLS = [("period", "Period"), ("days", "Open days"), ("count", "Renewals"), ("per_day", "Per day"),
-              ("mean", "Average time")]
+TABLE_COLS = [("period", "Period"), ("count", "Renewals"), ("rate", "Rate"), ("per_day", "Per day"),
+              ("mean", "Average time")]          # rate = renewals beyond 2 h ÷ checked-in bookings (12/18)
 
 
 def build_table(rows, chosen):
@@ -311,7 +356,7 @@ def build_table(rows, chosen):
 def michael_layout():
     """Michael's view as one card (no period dropdown: it uses the team's shared one)."""
     return html.Section(id="michael-view", style=CARD, children=[
-        html.P("RULE 2 · RENEWALS", style=KICKER),
+        html.P("Rule 2 · Renewals", style=KICKER),
         html.H2("How long do students stay when they renew?", style=TITLE),
         html.Div(id="michael-where", style={**SMALL, "margin": "0 0 8px"}),
         html.Div(style={"margin": "0 0 8px", "display": "flex", "alignItems": "baseline", "flexWrap": "wrap"},
@@ -346,10 +391,8 @@ def register_michael_callbacks(app, period_id="period", db_path=DEFAULT_DB, cell
     def update_michael_view(period, cell=None):
         s = summarise(df, period, cell)
         t = texts(s, period, cell)
-        foot = ("Per day is shown for all hours only (one hour has too few renewals)" if cell else
-                "Per day = renewals ÷ days the library was open")
         return (t["where"], t["hero"], t["note"], t["cap"], build_chart(s, empty_reason(period, cell, hours)),
-                build_table(table_rows(df, days, cell), period), foot)
+                build_table(table_rows(df, days, cell), period), TABLE_FOOT)
 
     return update_michael_view
 

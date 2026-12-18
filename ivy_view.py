@@ -7,11 +7,13 @@ Section 1 is Ivy's own heatmap code, copied as she wrote it (only her colour sca
   build_heatmap() : the Plotly heatmap (weekdays across, time slots down, N/A when closed, her purple)
 The rest puts her chart in a dashboard card and links it to the rest of the page:
   * it follows the team's shared period dropdown (her own Period dropdown and Dash app are not used),
-  * a clicked cell gets an outline and filters the other views (click it again to clear),
+  * on the team dashboard the heatmap shows the whole period; "Rule mode" shows the rules' effects on the cells,
   * booking_rate() gives the page's booking-rate tile.
 Ivy's definitions:
-  Booking rate  : checked-in room-hours / available room-hours.  Checked in = v_booking outcome 'completed'
-                  (renewals included); overlapping bookings of one room are counted once; available =
+  Booking rate  : booked room-hours / available room-hours. Booked = every reservation that was not
+                  cancelled (v_reservation result not early_cancel / late_cancel): checked-in bookings
+                  (renewals included) and no-shows (team decision 12/18; before, only checked-in bookings
+                  counted, which is a check-in rate); overlapping bookings of one room are counted once; available =
                   open minutes in the hour (academic_calendar) x number of rooms.
   No-show count : v_reservation rows with result 'no_show', counted in the hour the booking was to start.
   Year          : academic year 114 (2025-08-01 to 2026-07-31).
@@ -78,9 +80,11 @@ def load_records(db):
             "SELECT date, period_type, open_time, close_time FROM academic_calendar ORDER BY date"
         ).fetchall()
         intervals = defaultdict(list)
+        # booking rate = room-time that was BOOKED: every reservation that was not cancelled, so checked-in
+        # bookings and no-shows count, cancellations made before the start do not (12/18 team decision)
         for day, room, start, end in conn.execute(
-            "SELECT date, room_id, start_time, end_time FROM v_booking "
-            "WHERE outcome = 'completed' ORDER BY date, room_id, start_time"
+            "SELECT date, room_id, start_time, end_time FROM v_reservation "
+            "WHERE result NOT IN ('early_cancel', 'late_cancel') ORDER BY date, room_id, start_time"
         ):
             start, end = minute(start), minute(end)
             overlaps = intervals[day, room]
@@ -202,7 +206,7 @@ def build_heatmap(rows, period="regular", start_offset=0, end_offset=0, metric="
                 rate_text, count_text = f"{rate:.2f}%", str(count)
             figure.add_annotation(x=WEEKDAYS[weekday], y=TIME_SLOTS[hour], text=label,
                                   showarrow=False, font=dict(color=color))
-            hover_row.append(f"Booking Rate (Checked In): {rate_text}<br>No-Show Count: {count_text}")
+            hover_row.append(f"Booking Rate: {rate_text}<br>No-Show Count: {count_text}")
         hover_text.append(hover_row)
 
     common = dict(x=WEEKDAYS, y=TIME_SLOTS, xgap=1, ygap=1, hoverongaps=False,
@@ -221,7 +225,7 @@ def build_heatmap(rows, period="regular", start_offset=0, end_offset=0, metric="
 
 
 # ================================================================ 2. THE DASHBOARD CARD
-METRICS = {"rate": "Booking rate (checked in)", "noshow": "No-show count"}
+METRICS = {"rate": "Booking rate", "noshow": "No-show count"}
 IVY_METRIC = {"rate": "rate", "noshow": "count"}          # this card's switch -> her metric names
 HEAT_HEIGHT = 300          # px, the least height; in the dashboard the chart grows to fill the screen (Ivy's page: 570)
 
@@ -321,24 +325,29 @@ def cell_from_click(click):
 
 
 # ---------------------------------------------------------------- 2d. LAYOUT AND CALLBACK
-def ivy_layout(linked=True):
-    """Ivy's view as one card (no period dropdown: it uses the team's shared one)."""
+def ivy_layout(linked=True, rule_mode=False):
+    """Ivy's view as one card (no period dropdown: it uses the team's shared one).
+    rule_mode=True adds a "Rule mode" switch: the team dashboard then draws the rules' effects on the cells."""
     return html.Section(id="ivy-view", style={**CARD, "fontFamily": FONT, "color": INK, "display": "flex",
                                               "flexDirection": "column"}, children=[
         html.Div(style={"display": "flex", "alignItems": "baseline", "gap": "24px", "flexWrap": "wrap",
                         "marginBottom": "4px"}, children=[
-            html.Div([html.P("CONTEXT", style=KICKER), html.H2("When are rooms busiest?", style=TITLE)]),
+            html.Div([html.P("Room use by hour", style=KICKER), html.H2("When are rooms busiest?", style=TITLE)]),
             dcc.RadioItems(id="ivy-metric", value="rate", inline=True,
                            options=[{"label": v, "value": k} for k, v in METRICS.items()],
                            style={"fontSize": "13px", "color": MUTED, "marginLeft": "auto"},
                            inputStyle={"margin": "0 5px 0 14px", "accentColor": PURPLE}),
+            *([dcc.Checklist(id="ivy-rulemode", value=[], options=[{"label": " Rule mode", "value": "on"}],
+                             style={"fontSize": "13px", "fontWeight": 600, "color": PURPLE,
+                                    "border": f"1px solid {PURPLE}", "borderRadius": "14px", "padding": "1px 10px"},
+                             inputStyle={"accentColor": PURPLE})] if rule_mode else []),
         ]),
         dcc.Graph(id="ivy-heatmap", config={"displayModeBar": False, "responsive": True},
                   style={"flex": "1 1 0", "minHeight": f"{HEAT_HEIGHT}px"}),
-        html.P("Booking rate = checked-in ÷ open room-hours · no-show count = no-shows by booked start hour · "
-               "grey = closed · hover for both numbers"
-               + (" · click a cell to filter the rules (click again to clear)" if linked else ""),
-               style=CAPTION),
+        html.P(id="ivy-caption", style=CAPTION,
+               children="Booking rate = booked room-hours (not cancelled, no-shows included) ÷ open room-hours · "
+                        "no-show count = no-shows by booked start hour · grey = closed · hover for both numbers"
+                        + (" · click a cell to filter the rules (click again to clear)" if linked else "")),
     ])
 
 

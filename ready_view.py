@@ -54,6 +54,8 @@ AMBER_LIGHT = "#F6D9A8"
 GREY_SOLID, GREY_LIGHT, HAIR = "#A8A59B", "#E4E2DB", "#ebebeb"        # Rule 1's greys (team style, 12/18)
 STRIPES = f"repeating-linear-gradient(135deg, {AMBER} 0 3px, {AMBER_LIGHT} 3px 8px)"
 GREY_STRIPES = "repeating-linear-gradient(135deg, #A8A59B 0 3px, #E4E2DB 3px 8px)"
+PURPLE_LIGHT = "#D9C3DD"
+PURPLE_STRIPES = f"repeating-linear-gradient(135deg, {PURPLE} 0 3px, {PURPLE_LIGHT} 3px 8px)"
 MAX_CAP, DEFAULT_CAP = 15, 4
 EXAM = ["midterm", "final"]
 PER_PERIOD = {"midterm", "final", "winter_break", "summer_break"}   # counted per period; the rest per week
@@ -187,7 +189,7 @@ def share_figure(ranked, s, cap, rules=True, height=118):
     light = [s["heavy_multi"] / people, s["seat_share_multi"] / 100]
     total = [a + b for a, b in zip(solid, light)]
     text = [f"{total[0]:.0%} of people", f"{total[1]:.0%} of bookings"]
-    c_solid, c_light, ink = (AMBER, AMBER_LIGHT, AMBER_INK) if rules else (GREY_SOLID, GREY_LIGHT, INK)
+    c_solid, c_light, ink = (AMBER, AMBER_LIGHT, AMBER_INK) if rules else (PURPLE, PURPLE_LIGHT, PURPLE)
     common = dict(y=names, orientation="h", width=.58, showlegend=False, hoverinfo="skip")
     fig = go.Figure([
         go.Bar(x=solid, marker_color=c_solid, **common),
@@ -210,14 +212,14 @@ def card_children(s, cap, unit_text, ranked=None, rules=True, height=118):
         return [html.P("No completed bookings on these dates.", style=MUTED_TEXT)]
     p = s["people_share"]
     label = lambda v: f"{v:.0f}%"
-    ink = AMBER_INK if rules else INK
+    ink = AMBER_INK if rules else PURPLE
     hero = html.Div(style={"display": "flex", "alignItems": "baseline", "gap": "10px", "flexWrap": "wrap",
                            "margin": "4px 0 2px"}, children=[
-        html.Span(label(p), style=BIG),
-        html.Span(["of users book over ", html.B(f"{cap} times", style={"color": ink}),
-                   " · join ", html.B(label(s["seat_share"]), style={"color": INK}),
-                   " of bookings"], style=MUTED_TEXT, title=f"More than {cap} bookings {unit_text}")])
-    solid, stripes = (AMBER, STRIPES) if rules else (GREY_SOLID, GREY_STRIPES)
+        html.Span(f"{cap} times", style=BIG),          # 12/18: the cap first, the number people set
+        html.Span(["max · ", html.B(label(p), style={"color": ink}), " go over, joining ",
+                   html.B(label(s["seat_share"]), style={"color": INK}), " of bookings"],
+                  style=MUTED_TEXT, title=f"More than {cap} bookings {unit_text}")])
+    solid, stripes = (AMBER, STRIPES) if rules else (PURPLE, PURPLE_STRIPES)
     keys = html.Div(style={**SMALL, "display": "flex", "gap": "12px", "color": "#444", "whiteSpace": "nowrap",
                            "overflow": "hidden"}, children=[
         _key(solid, f"Always the same group ({s['heavy_one']:,})"),

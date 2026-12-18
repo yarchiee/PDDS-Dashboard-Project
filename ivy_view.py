@@ -344,10 +344,12 @@ def ivy_layout(linked=True, rule_mode=False):
         ]),
         dcc.Graph(id="ivy-heatmap", config={"displayModeBar": False, "responsive": True},
                   style={"flex": "1 1 0", "minHeight": f"{HEAT_HEIGHT}px"}),
-        html.P(id="ivy-caption", style=CAPTION,
+        html.Details([html.Summary("How the heatmap is counted", style={"cursor": "pointer"}),   # 12/18: folded
+                      html.P(id="ivy-caption", style={"margin": "4px 0 0"},
                children="Booking rate = booked room-hours (not cancelled, no-shows included) ÷ open room-hours · "
                         "no-show count = no-shows by booked start hour · grey = closed · hover for both numbers"
-                        + (" · click a cell to filter the rules (click again to clear)" if linked else "")),
+                        + (" · click a cell to filter the rules (click again to clear)" if linked else ""))],
+                     style=CAPTION),
     ])
 
 

@@ -114,8 +114,8 @@ def with_deadline(gu, deadline=30):
 
 
 def labels(deadline=30):
-    return {"early": f"Cancelled {deadline}+ min before", "late": f"Cancelled under {deadline} min before",
-            "ended": ENDED}
+    return {"early": f"Cancel {deadline}+ min", "late": f"Cancel < {deadline} min",
+            "ended": "Ended early"}            # 12/18 (TA): the same short names as the All periods table
 
 
 def in_period(df, period, dates=None):
@@ -134,6 +134,7 @@ def in_cell(df, cell):
 # ---------------------------------------------------------------- 2. STYLE (same as Ready's card)
 PURPLE, AMBER, AMBER_INK = "#6D2077", "#E39B2B", "#8A5300"
 GREY_SOLID, AMBER_LIGHT, GREY_LIGHT = "#A8A59B", "#F3D3A3", "#E4E2DB"
+PURPLE_LIGHT = "#D9C3DD"        # the key bars when no rule is applied
 INK, MUTED, HAIR = "#1a1a1a", "#666666", "#ebebeb"
 FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
 CARD = {"background": "white", "borderRadius": "14px", "padding": "18px 20px", "minWidth": 0,
@@ -150,9 +151,10 @@ CAPTION = {"fontSize": "13px", "color": MUTED, "margin": "6px 0 0"}
 CHART_HEIGHT = 190      # px, the same height as the other rule charts on the dashboard
 
 
-def make_figure(gu, n, deadline=30, amber=("ended",)):
+def make_figure(gu, n, deadline=30, amber=("ended",), purple=()):
     """Each bar = share of all reservations, split: solid = room left empty, hatched = used again.
-    amber = the groups a rule applies to (the dashboard's cancel-deadline and early-release settings)."""
+    amber = the groups a rule applies to (the dashboard's cancel-deadline setting); purple = the key groups
+    shown in purple when no rule applies to them."""
     gu = with_deadline(gu, deadline)
     keys = ["early", "late", "ended"]
     names = [labels(deadline)[k] for k in keys]
@@ -160,6 +162,10 @@ def make_figure(gu, n, deadline=30, amber=("ended",)):
     k, reb = agg.k, agg.reb
     k.index = reb.index = names
     rule = [g in amber for g in keys]
+    key = [g in purple and g not in amber for g in keys]
+    solid = [AMBER if r else PURPLE if p else GREY_SOLID for r, p in zip(rule, key)]
+    light = [AMBER_LIGHT if r else PURPLE_LIGHT if p else GREY_LIGHT for r, p in zip(rule, key)]
+    ink = [AMBER_INK if r else PURPLE if p else INK for r, p in zip(rule, key)]
     reused = [f"{r / t:.0%}" if t else "–" for r, t in zip(reb, k)]
     cd = np.column_stack([k.astype(int), (k - reb).astype(int), reb.astype(int), reused,
                           [f"{v:.1%}" for v in k / n]])
@@ -169,12 +175,12 @@ def make_figure(gu, n, deadline=30, amber=("ended",)):
                                  "<br>Left empty: %{customdata[1]:,} · used again by someone else: "
                                  "%{customdata[2]:,} (%{customdata[3]})<extra></extra>"))
     fig = go.Figure([
-        go.Bar(x=(k - reb) / n, marker_color=[AMBER if r else GREY_SOLID for r in rule], **common),
-        go.Bar(x=reb / n, marker_color=[AMBER_LIGHT if r else GREY_LIGHT for r in rule],
+        go.Bar(x=(k - reb) / n, marker_color=solid, **common),
+        go.Bar(x=reb / n, marker_color=light,
                marker_pattern=dict(shape="/", fgcolor="white", size=6, solidity=0.25),
                text=[f"{t:.1%} · {u} reused" if t else "" for t, u in zip(k / n, reused)],
                textposition="outside", cliponaxis=False,
-               textfont=dict(color=[AMBER_INK if r else INK for r in rule], size=12), **common),
+               textfont=dict(color=ink, size=12), **common),
     ])
     top = float((k / n).max()) or 0.01
     fig.update_layout(height=CHART_HEIGHT, barmode="stack", barcornerradius=4, showlegend=False,
@@ -190,7 +196,8 @@ def make_figure(gu, n, deadline=30, amber=("ended",)):
     return fig
 
 
-def rule1_outputs(period, cell=None, db_path=DEFAULT_DB, linked=False, dates=None, deadline=30, amber=("ended",)):
+def rule1_outputs(period, cell=None, db_path=DEFAULT_DB, linked=False, dates=None, deadline=30, amber=("ended",),
+                  purple=()):
     """figure, headline number, headline note, caption, 'which hours' line."""
     d = load_rule1(db_path)
     gu = in_cell(in_period(d["gu"], period, dates), cell)
@@ -199,10 +206,10 @@ def rule1_outputs(period, cell=None, db_path=DEFAULT_DB, linked=False, dates=Non
     where = (f"Only {DAYS[cell['wd']]} {cell['hour']}:00 (clicked in the heatmap)" if cell
              else f"All hours of {SHORT[period or 'all']}" + (" · click a heatmap cell to narrow" if linked else ""))
     caption = ("Share of all reservations · solid = the room stayed empty, light = someone else booked it again · "
-               "amber = a rule could apply"
+               "amber = a rule applies · purple = the key bars when no rule is applied"
                + (f" · cancelled rooms were used again in {canc.rebooked.mean():.0%} of cases, rooms left early in "
                   f"only {early.rebooked.mean():.0%}" if len(canc) and len(early) else ""))
-    return (make_figure(gu, n, deadline, amber), f"{gu.kind.isin(RULE_KINDS).sum() / n:.0%}",
+    return (make_figure(gu, n, deadline, amber, purple), f"{gu.kind.isin(RULE_KINDS).sum() / n:.0%}",
             "were checked in, then ended 15+ min early", caption, where)
 
 

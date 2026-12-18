@@ -47,7 +47,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from dash import Dash, Input, Output, ctx, dcc, html
+from dash import Dash, Input, Output, ctx, dcc, html, no_update
 
 from periods import set_periods                                                 # the 114 calendar, kept in git
 from ivy_view import booking_rate, ivy_layout, period_dates, make_figure as ivy_figure   # Ivy's heatmap, her code
@@ -55,7 +55,7 @@ from kelly_view import (all_periods_table as kelly_all, kelly_layout, load_rule1
                         rule1_outputs)
 from ready_view import (all_periods_table as ready_all, card_children as ready_card,        # Rule 3: Ready's view
                         cap_summary, load_participation, rank_in_units, ready_layout, unit_text)
-from michael_view import (METHOD as RULE2_METHOD, HIDDEN as M_HIDDEN, PANE as M_PANE,      # Rule 2: Michael's view
+from michael_view import (HIDDEN as M_HIDDEN, PANE as M_PANE,      # Rule 2: Michael's view
                           build_table as michael_table, build_chart as michael_chart, TABLE_FOOT as M_FOOT,
                           table_rows as michael_table_rows,
                           empty_reason as michael_empty_reason, hm as michael_hm, load as michael_load,
@@ -231,7 +231,7 @@ def full_slots(scope, cell=None):
 
 
 # ---------------------------------------------------------------------------- the rule sliders
-RULE_DEFAULTS = {"cap": 4, "renew": 60, "wait": 10, "early": "on", "deadline": 30}
+RULE_DEFAULTS = {"cap": 4, "renew": 60, "wait": 10, "early": "off", "deadline": 30}
 RENEW_NOW, WAIT_NOW = 120, 13      # current rule: renew up to 2 h; no-show rooms released after a median 13 min
 
 
@@ -325,6 +325,12 @@ def _base(fig, height, **kw):
 
 
 # ============================================================================ 3. TEXT
+RULE2_COUNTED = ("Counts renewals with more than 2 h booked in total (first booking + renewal). Time used = "
+                 "check-out − booked start, up to the booked end (4 h at most); renewals with no check-out are "
+                 "counted but not averaged. Per day = renewals ÷ days the library was open; periods follow "
+                 "periods.py.")     # 12/18: the team's wording
+
+
 def michael_card():
     """Michael's card, with his definition note folded under it."""
     card = michael_layout()
@@ -333,7 +339,7 @@ def michael_card():
     graph.children[0].children[0].style = {"height": f"{RULE_CHART_HEIGHT}px"}   # his chart, at the rule-chart height
     card.children.append(html.Details(style={"fontSize": "12px", "color": MUTED, "marginTop": "4px"}, children=[
         html.Summary("How Rule 2 is counted", style={"cursor": "pointer"}),
-        html.P(RULE2_METHOD, style={"margin": "4px 0 0", "lineHeight": 1.45})]))
+        html.P(RULE2_COUNTED, style={"margin": "4px 0 0", "lineHeight": 1.45})]))
     return card
 
 
@@ -346,7 +352,7 @@ def subtitle(scope):
 # ============================================================================ 4. APP
 # one 1440 x 900 screen (a MacBook browser window): header, 3 KPI cards, heatmap, the three rule cards
 RULE_CHART_HEIGHT = 118
-HEAT_H = 308
+HEAT_H = 430          # 12/18 (TA): a bigger heatmap; the rule cards may sit just below the fold
 CARD = {"background": "white", "borderRadius": "14px", "padding": "10px 16px", "minWidth": 0,
         "border": "1px solid #e7e5df"}
 KICKER = {"fontSize": "11px", "fontWeight": 600, "color": PURPLE, "letterSpacing": ".1em", "margin": "0 0 4px"}
@@ -373,7 +379,8 @@ body{{margin:0;background:{PAGE}}}
 #kelly-view .js-plotly-plot, #kelly-chart {{height: {RULE_CHART_HEIGHT}px !important}}
 #ivy-view {{flex: 1 1 auto; min-height: 0; overflow: hidden}}
 #ivy-heatmap {{min-height: 0 !important; flex: 1 1 0 !important}}
-#ivy-caption {{white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px !important}}
+#ivy-view details {{margin-top: 2px !important}}
+#t0-note, #t1-note, #t2-note, #t3-note {{display: none}}
 #kelly-where, #michael-where, #ready-where {{display: none}}
 """
 
@@ -406,7 +413,8 @@ def badge(numbers, text=None):
             for n in numbers]
     return html.Span(dots + ([text] if text else []), style={
         "background": PURPLE, "color": "white", "fontSize": "11.5px", "fontWeight": 600,
-        "padding": "3px 9px 3px 4px" if text else "3px 0 3px 4px",
+        "padding": ("3px 9px 3px 4px" if numbers else "3px 10px") if text else "3px 0 3px 4px",
+        "justifyContent": "center",
         "borderRadius": "14px", "display": "inline-flex", "alignItems": "center", "whiteSpace": "nowrap"})
 
 
@@ -427,7 +435,8 @@ def rule_row(key, rule, name, desc, setting):
     """One rule: its card number, name (definition on hover), its setting, people limited, room time given back."""
     return html.Div(style={**DECIDE_COLS, "padding": "10px 0", "borderTop": f"1px solid {HAIR}"}, children=[
         html.Div([badge([rule]) if rule else badge([], "Heatmap"), html.Span(name, style={"marginLeft": "8px"}),
-                  html.Span(" ⓘ", title=desc, style={"color": MUTED, "cursor": "help", "fontWeight": 400})],
+                  html.Span("ⓘ", title=desc, style={"color": MUTED, "cursor": "help", "fontWeight": 400,
+                                                    "marginLeft": "6px"})],
                  style={"fontSize": "15px", "fontWeight": 700, "display": "flex", "alignItems": "center"}),
         html.Div([html.Div(id=f"lab-{key}", style={"fontSize": "14px", "fontWeight": 700, "marginBottom": "2px"}),
                   setting, html.Div(id=f"now-{key}", style={"fontSize": "12px", "color": AMBER_INK})]),
@@ -480,44 +489,27 @@ def rules_panel():
                               style={**H2, "margin": "0 0 2px"}),
                       html.Div("Numbers match the Rule cards; the heatmap outlines show where the rules free a room",
                                style={"fontSize": "13px", "color": AMBER_INK, "fontWeight": 600})]),
-            html.Div(style={"display": "flex", "alignItems": "center", "gap": "10px", "marginLeft": "auto"}, children=[
-                html.Span("Apply the rules to the page", style={"fontSize": "13px", "color": MUTED}),
-                dcc.RadioItems(id="rules-on", value="on", inline=True,
-                               options=[{"label": "On", "value": "on"}, {"label": "Off", "value": "off"}],
-                               className="onoff",
-                               labelStyle={"padding": "6px 14px", "cursor": "pointer", "fontSize": "14px",
-                                           "fontWeight": 600},
-                               inputStyle={"display": "none"},
-                               style={"display": "flex", "border": f"1px solid {PURPLE}", "borderRadius": "8px",
-                                      "overflow": "hidden", "width": "fit-content"}),
-            ]),
-            html.Button("Done", id="rules-close", n_clicks=0, style={
-                "alignSelf": "flex-start", "background": PURPLE, "color": "white", "border": "none",
-                "borderRadius": "8px", "padding": "8px 18px", "fontSize": "14px", "fontWeight": 600,
-                "cursor": "pointer"}),
+            html.Button("Apply rules", id="rules-apply", n_clicks=0, style={**BTN, "alignSelf": "flex-start",
+                                                                           "marginLeft": "auto"}),
         ]),
         html.Div(style={"display": "flex", "gap": "12px", "margin": "12px 0 6px", "flexWrap": "wrap"}, children=[
             total_box("hours", "Extra room time when every room is booked", "#f6eef7", PURPLE),
             total_box("people", "People limited by at least one rule", "#f7f6f2", INK),
-            total_box("full", "Time with every room taken", "#f7f6f2", INK),
         ]),
         html.Div(style={**DECIDE_COLS, "fontSize": "12.5px", "color": MUTED, "fontWeight": 600, "padding": "4px 0"},
                  children=[html.Div("Rule"), html.Div("Setting"), html.Div("People limited"),
                            html.Div("Room time given back")]),
+        rule_row("wait", None, "No-show wait", "Minutes before an empty booked room is released",
+                 slider("rule-wait", 5, 20, 5, {i: str(i) for i in range(5, 21, 5)})),
         rule_row("deadline", "1", "Cancel deadline", "No cancelling less than this many minutes before the start",
                  dcc.Slider(id="rule-deadline", min=0, max=120, step=None, value=RULE_DEFAULTS["deadline"],
                             marks={v: str(v) for v in (0, 15, 30, 60, 120)}, updatemode="mouseup",
                             allow_direct_input=False)),
-        rule_row("early", "1", "Release rooms left early", "Free the room when a group checks out 15+ min early",
-                 dcc.RadioItems(id="rule-early", value=RULE_DEFAULTS["early"], inline=True,
-                                options=[{"label": " On", "value": "on"}, {"label": " Off", "value": "off"}],
-                                labelStyle={"marginRight": "16px", "fontSize": "14px"})),
-        rule_row("wait", None, "No-show wait", "Minutes before an empty booked room is released",
-                 slider("rule-wait", 5, 20, 5, {i: str(i) for i in range(5, 21, 5)})),
         rule_row("renew", "2", "Longest renewal", "Max extra time a booking can renew for",
                  slider("rule-renew", 0, 120, 30, {i: str(i) for i in range(0, 121, 30)})),
         rule_row("cap", "3", "Booking cap per person", "Max bookings a person can join (a week in regular weeks, "
                  "a period otherwise)", slider("rule-cap", 1, 15, 1, {i: str(i) for i in (1, 5, 10, 15)})),
+        dcc.Store(id="rule-early", data="off"),      # 12/18 (TA): releasing rooms left early is no longer a rule
         html.Details([html.Summary("How it's counted", style={"cursor": "pointer"}), html.P([
             "Room time counts only half-hours when all 14 rooms were booked, so every rule has the same base; it is "
             "the most a rule could give to other students · each member of a booking counts once · a person limited "
@@ -531,6 +523,8 @@ def rules_panel():
     return html.Div(id="rules-modal", style=MODAL_HIDDEN, children=[panel])
 
 
+BTN = {"background": PURPLE, "color": "white", "border": "none", "borderRadius": "8px", "padding": "8px 18px",
+       "fontSize": "14px", "fontWeight": 600, "cursor": "pointer"}
 MODAL_SHOWN = {"position": "fixed", "inset": 0, "background": "rgba(20, 10, 25, .45)", "zIndex": 3000,
                "display": "flex", "alignItems": "center", "justifyContent": "center"}
 MODAL_HIDDEN = {**MODAL_SHOWN, "display": "none"}
@@ -545,8 +539,8 @@ def week_pick(pick_id, label):
     """How many whole weeks to add before / after the period (Ivy's start / end offsets, without minus signs)."""
     return control(label, dcc.Dropdown(
         id=pick_id, value=0, clearable=False, searchable=False,
-        options=[{"label": f"{n} week{'s' if n > 1 else ''}", "value": n} for n in range(5)],
-        style={"width": "112px", "color": INK, "fontSize": "14px"}))
+        options=[{"label": str(n), "value": n} for n in range(5)],      # the label already says weeks
+        style={"width": "72px", "color": INK, "fontSize": "14px"}))
 
 
 app = Dash(__name__, title="Discussion rooms · real data (Team 05)")
@@ -555,6 +549,7 @@ app.index_string = app.index_string.replace("</head>", f"<style>{CSS}</style></h
 
 app.layout = html.Div(style={"fontFamily": FONT, "color": INK}, children=[
     dcc.Store(id="scope"),          # {"period", "start", "end", "dates"}: every view uses these dates
+    dcc.Store(id="rules-on", data="off"),   # off = the period's own data (the start, and after Reset)
     html.Div(id="header", style={"background": PURPLE, "color": "white", "padding": "8px 24px",
                                  "position": "sticky", "top": 0, "zIndex": 1000,
                                  "boxShadow": "0 2px 6px rgba(0, 0, 0, .15)"}, children=[
@@ -566,6 +561,7 @@ app.layout = html.Div(style={"fontFamily": FONT, "color": INK}, children=[
                     html.Span(id="subtitle", style={"fontSize": "12.5px", "opacity": .95}),
                 ]),
                 html.Div([chip(None, "Booking data", gradient=True), chip(AMBER, "Where a rule applies"),
+                          chip("#C9A3D0", "Key bars (rules off)"),
                           chip(GREY, "Other"),
                           html.Span("ⓘ Dates used", id="dates-label", style={
                               "fontSize": "12px", "opacity": .9, "cursor": "help", "marginLeft": "18px",
@@ -573,13 +569,19 @@ app.layout = html.Div(style={"fontFamily": FONT, "color": INK}, children=[
                          style={"marginTop": "3px", "marginLeft": "-14px"}),
             ]),
             html.Div(style={"display": "flex", "gap": "8px", "alignItems": "flex-end"}, children=[
+                # 12/18 (TA): weeks before | period | weeks after, in the order of the calendar
+                week_pick("weeks-before", "Weeks before"),
+                html.Span("+", style={"fontSize": "18px", "paddingBottom": "6px", "opacity": .9}),
                 control("Period", dcc.Dropdown(id="period", value=DEFAULT_PERIOD, clearable=False, searchable=False,
                                                options=[{"label": v, "value": k} for k, v in PERIODS.items()],
                                                style={"width": "170px", "color": INK, "fontSize": "14px"})),
                 html.Span("+", style={"fontSize": "18px", "paddingBottom": "6px", "opacity": .9}),
-                week_pick("weeks-before", "Weeks before"),
-                html.Span("+", style={"fontSize": "18px", "paddingBottom": "6px", "opacity": .9}),
                 week_pick("weeks-after", "Weeks after"),
+                html.Button("Reset", id="rules-reset", n_clicks=0, title="Back to the period's own data: rules "
+                            "off, settings back to their defaults", style={
+                    "height": "36px", "marginLeft": "6px", "background": "transparent", "color": "white",
+                    "border": "1px solid rgba(255, 255, 255, .8)", "borderRadius": "8px", "padding": "0 14px",
+                    "fontSize": "14px", "fontWeight": 600, "cursor": "pointer"}),
                 html.Button(["⚙ Rules ", html.Span(id="rules-count", style={"opacity": .85, "fontWeight": 400})],
                             id="rules-open", n_clicks=0, title="Set the booking rules", style={
                     "height": "36px", "marginLeft": "6px", "background": "white", "color": PURPLE,
@@ -590,8 +592,8 @@ app.layout = html.Div(style={"fontFamily": FONT, "color": INK}, children=[
     ]),
     html.Div(style={**PAGE_BOX, "padding": "8px 24px 16px"}, children=[
         # 1. three KPI cards
-        html.Div(style={"display": "grid", "gap": "8px", "gridTemplateColumns": "repeat(3, minmax(0, 1fr))"},
-                 children=[tile(i) for i in range(3)]),
+        html.Div(style={"display": "grid", "gap": "8px", "gridTemplateColumns": "repeat(4, minmax(0, 1fr))"},
+                 children=[tile(i) for i in range(4)]),
         # 2. when are rooms busy? the whole period; outlines show where the rules free a room
         html.Div(ivy_layout(linked=False),
                  style={"height": f"{HEAT_H}px", "display": "flex", "flexDirection": "column"}),
@@ -613,19 +615,28 @@ def update_scope(period, before, after):
     return make_scope(period, -(before or 0), after or 0)        # Ivy's offsets: negative start = earlier
 
 
-@app.callback(Output("rules-modal", "style"), Input("rules-open", "n_clicks"), Input("rules-close", "n_clicks"),
+@app.callback(Output("rules-modal", "style"), Output("rules-on", "data"),
+              [Output(f"rule-{k}", "value") for k in ("deadline", "wait", "renew", "cap")],
+              Input("rules-open", "n_clicks"), Input("rules-apply", "n_clicks"), Input("rules-reset", "n_clicks"),
               prevent_initial_call=True)
-def toggle_rules(_open, _close):
-    return MODAL_SHOWN if ctx.triggered_id == "rules-open" else MODAL_HIDDEN
+def toggle_rules(_open, _apply, _reset):
+    """Rules: open the window · Apply rules: use the settings on the page · Reset: the period's own data, rules
+    off and every setting back to its default."""
+    keep = [no_update] * 4
+    if ctx.triggered_id == "rules-open":
+        return MODAL_SHOWN, no_update, *keep
+    if ctx.triggered_id == "rules-apply":
+        return MODAL_HIDDEN, "on", *keep
+    return MODAL_HIDDEN, "off", *[RULE_DEFAULTS[k] for k in ("deadline", "wait", "renew", "cap")]
 
 
 SLIDERS = [Input("rule-cap", "value"), Input("rule-renew", "value"), Input("rule-wait", "value"),
-           Input("rule-early", "value"), Input("rule-deadline", "value")]
-ON = Input("rules-on", "value")          # the header's Apply rules switch: off = the period's data as it is
+           Input("rule-early", "data"), Input("rule-deadline", "value")]
+ON = Input("rules-on", "data")          # the header's Apply rules switch: off = the period's data as it is
 
 
 @app.callback([Output("subtitle", "children")] +
-              [Output(f"t{i}-{k}", "children") for i in range(3) for k in ("title", "value", "note")],
+              [Output(f"t{i}-{k}", "children") for i in range(4) for k in ("title", "value", "note")],
               Input("scope", "data"))
 def update_period(scope):
     d = load()
@@ -637,14 +648,15 @@ def update_period(scope):
         ("Booking rate", f"{booking_rate(scope['period'], DB, scope['start'], scope['end']):.0%}",
          "of open room-hours were booked (not cancelled)"),
         ("No-show rate", f"{not_in / max(used + not_in, 1):.1%}", f"{not_in:,} of {used + not_in:,} bookings not checked in"),
+        ("Typical cancel time", *cancel_time(scope)),
         ("Average stay with renewal", michael_hm(s["mean"]), f"{michael_plural(s['renewed'], 'renewal')} beyond 2 h"),
     ]
     return [subtitle(scope)] + [v for t in tiles for v in t]
 
 
 @app.callback([Output("decide-kicker", "children"), Output("rules-count", "children")]
-              + [Output(f"total-{k}{n}", "children") for k in ("hours", "people", "full") for n in ("", "-note")]
-              + [Output(f"{k}-{key}", "children") for key in ("deadline", "early", "wait", "renew", "cap")
+              + [Output(f"total-{k}{n}", "children") for k in ("hours", "people") for n in ("", "-note")]
+              + [Output(f"{k}-{key}", "children") for key in ("deadline", "wait", "renew", "cap")
                  for k in ("lab", "now", "people", "hours")],
               Input("scope", "data"), *SLIDERS, ON)
 def update_rules(scope, cap, renew, wait, early, deadline, on):
@@ -659,8 +671,6 @@ def update_rules(scope, cap, renew, wait, early, deadline, on):
         f"{deadline} min before" if deadline else "No deadline", "",
         people_bar(p["deadline"], f"{r['late_cancels']:,} late cancellations" if deadline else "no one is limited"),
         hours_bar(h["deadline"]),
-        "On" if early == "on" else "Off", "",
-        html.Span("No one is limited", style={"fontSize": "14px", "color": MUTED}), hours_bar(h["early"]),
         f"{wait} min", f"Now: about {WAIT_NOW} min (median)",
         people_bar(p["wait"], f"at least {r['late_groups']:,} late groups would lose the room"), hours_bar(h["wait"]),
         f"{renew} min" if renew else "No renewals", f"Current rule: {RENEW_NOW} min",
@@ -672,18 +682,10 @@ def update_rules(scope, cap, renew, wait, early, deadline, on):
                    html.B(f"{ready['heavy_multi']:,} with 2+ groups"), " (may book for classmates)"]),
         hours_bar(h["cap"]),
     ]
-    if r["open_slots"] and r["full_slots"]:
-        now = r["full_slots"] / r["open_slots"]
-        after = (r["full_slots"] - len(r["freed_full"])) / r["open_slots"]
-        full = [html.Span(f"{now:.1%}", style={"color": "#999", "textDecoration": "line-through", "fontSize": "20px"}),
-                " → ", f"{after:.1%}"]
-        full_note = f"at most · now {r['full_hours']:,.0f} h"
-    else:
-        full, full_note = "0%", "there was always a free room"
     return [f"DECIDE THE RULES · {name(scope, PERIODS).upper()}", f"· on · {total:,.0f} h back" if on else "· off",
             f"{total:,.0f} h", f"of {base:,.0f} room-hours ({total / base:.0%})" if base else "every room was never taken",
             f"{r['people_all']:,}", f"of {r['users']:,} people who used a room ({r['people_all'] / max(r['users'], 1):.0%})",
-            full, full_note] + rows
+            ] + rows
 
 
 # Ivy's heatmap, drawn by her make_figure for the whole period. The rules' effects show at once, like on the
@@ -746,7 +748,7 @@ def update_ivy(scope, metric, cap, renew, wait, early, deadline, on):
               Output("kelly-cap", "children"), Output("kelly-where", "children"), Output("kelly-table", "children"),
               Output("kelly-table", "style"), Output("kelly-chart", "style"),
               Input("scope", "data"), Input("kelly-tab", "value"), Input("rule-deadline", "value"),
-              Input("rule-early", "value"), ON)
+              Input("rule-early", "data"), ON)
 def update_kelly(scope, tab, deadline, early, on):
     on = on == "on"
     if not on:                                          # rules off: her 30-min split, nothing in amber
@@ -754,7 +756,8 @@ def update_kelly(scope, tab, deadline, early, on):
     dl = int(deadline) if deadline else 30
     amber = (("late",) if deadline else ()) + (("ended",) if early == "on" else ())
     fig, hero, note, caption, _ = rule1_outputs(scope["period"], None, DB, dates=scope["dates"], deadline=dl,
-                                                amber=amber)
+                                                amber=amber, purple=("late",))   # purple = the key bar
+    hero, note = cancel_time(scope, dl)                 # 12/18: the time people cancel, not the early check-outs
     show = tab == "all"
     top = max(sum(t.x[i] for t in fig.data) for i in range(len(fig.data[0].x))) if fig.data else 0.01
     fig.update_xaxes(range=[0, top * 2.6])     # room for the longest bar's label in the narrower card
@@ -762,7 +765,7 @@ def update_kelly(scope, tab, deadline, early, on):
     fig.update_xaxes(title=None)
     line = [badge(["1"]), " ", "Rules off: the period's data as it is"] if not on else [
             badge(["1"]), " ", (f"Deadline {deadline} min" if deadline else "No cancel deadline"),
-            " · early release " + ("on" if early == "on" else "off") + (" (amber)" if amber else "")]
+            " (amber)" if amber else ""]
     how = html.Details([html.Summary("How Rule 1 is counted", style={"cursor": "pointer"}),
                         html.P(caption, style={"margin": "4px 0 0", "lineHeight": 1.45})])
     return (fig, hero, note, [html.Span(line), how], name(scope, PERIODS),
@@ -811,7 +814,8 @@ def update_michael(scope, renew, on):
     renew = int(renew) if on else RENEW_NOW            # rules off: as now, nothing cut short
     limit = renew if renew < RENEW_NOW else None
     s = michael_summarise(michael_scope(scope), None)
-    fig = michael_chart(s, michael_empty_reason(scope["period"], None, MICHAEL_HOURS), limit=limit)
+    fig = michael_chart(s, michael_empty_reason(scope["period"], None, MICHAEL_HOURS), limit=limit,
+                        key_over=RULE_DEFAULTS["renew"])        # rules off: stays over 3 h in purple
     fig.update_layout(height=RULE_CHART_HEIGHT, margin=dict(b=22))
     fig.update_xaxes(title=None)
     hero = michael_hm(michael_mean(MICHAEL, None, limit, scope["dates"]))
@@ -819,14 +823,27 @@ def update_michael(scope, renew, on):
     cap = [badge(["2"]), " ",
            (f"Limit {renew} min: stays over {hm_short(120 + renew)} (amber) cut short"
             if limit is not None else "Limit as now (2 h): no stay is cut short")]
-    table = michael_table(michael_table_rows(MICHAEL, MICHAEL_DAYS, None, scope["period"], scope["dates"],
-                                             abs(scope["start"]) + abs(scope["end"]), DB), scope["period"])
+    table = michael_table(michael_table_rows(MICHAEL, MICHAEL_DAYS), scope["period"])
     return name(scope, PERIODS), hero, note, cap, fig, table, M_FOOT
 
 
+def cancel_time(scope, deadline=None):
+    """Rule 1's headline (12/18): how long before the start people cancel, as the median, since a few
+    cancellations made days ahead pull the mean far up (final exams: mean 10 h, median 1 h 40 min).
+    Returns the time and a note; with a deadline, the share that cancel later than it."""
+    x = in_scope(load()["x"], scope)
+    m = x[(x.cancel_type != "no_show") & (x.minutes_before_start >= 0)].minutes_before_start
+    if not len(m):
+        return "–", "no cancellations on these dates"
+    note = f"before the start (median of {len(m):,} cancellations)"
+    if deadline:
+        note = f"median, before start · {(m < deadline).mean():.0%} under {deadline} min"
+    return hm_short(m.median()), note
+
+
 def hm_short(minutes):
-    h, m = divmod(int(minutes), 60)
-    return f"{h} h" + (f" {m} min" if m else "")
+    h, m = divmod(int(round(minutes)), 60)
+    return f"{m} min" if not h else f"{h} h" + (f" {m} min" if m else "")
 
 
 # Rule 3: Ready's card on the dashboard's dates; its cap is rule 3 in the Rules window

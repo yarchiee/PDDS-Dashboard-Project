@@ -10,7 +10,7 @@ Metric   : time used = check-out time - booked start time (average)
 Chart    : renewals that used the room 2 h or more, by time used, as a SHARE of them (horizontal bars, same
            form as Rule 1). Left before 2 h (Rule 1 has rooms left early) and no check-out are not drawn (12/18).
            Amber = stays the dashboard's renewal limit would cut short, grey = the rest (no purple, 12/18).
-Switch   : This period (chart) / All periods (a table: renewals, open days, per day, average time),
+Switch   : This period (chart) / All periods (a table: renewals, rate, per open day, average time),
            in the same space, so the card keeps its height.
            The table shows renewals per OPEN DAY, not a rate: breaks have the highest renewal rate, partly because
            so few bookings are made, but per open day they have the fewest renewals.
@@ -218,7 +218,7 @@ AMBER, AMBER_INK, GREY_SOLID, HAIR = "#E39B2B", "#8A5300", "#A8A59B", "#ebebeb" 
 FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"   # same as the team
 
 
-def build_chart(s, reason="No renewals beyond 2 h here", limit=None):
+def build_chart(s, reason="No renewals beyond 2 h here", limit=None, key_over=None):
     """Renewals that used the room 2 h or more, by time used, as a share of them (same form as Rule 1).
     Left before 2 h (Rule 1 shows rooms left early) and no check-out (time unknown) are left out (12/18).
     limit = the dashboard's renewal limit in minutes: bars beyond 2 h + limit are amber (they would be cut short)."""
@@ -235,11 +235,14 @@ def build_chart(s, reason="No renewals beyond 2 h here", limit=None):
     names = [b[0] for b in bins]
     share = [c / total for c in counts]
     cut = [limit is not None and hi > LIMIT + limit + 1 for _, lo, hi in bins]
+    key = [limit is None and key_over is not None and hi > LIMIT + key_over + 1 for _, lo, hi in bins]
+    solid = [AMBER if c else PURPLE if k else GREY_SOLID for c, k in zip(cut, key)]
+    ink = [AMBER_INK if c else PURPLE if k else INK for c, k in zip(cut, key)]
     fig.add_trace(go.Bar(
         x=share, y=names, orientation="h", width=.62,
-        marker=dict(color=[AMBER if c else GREY_SOLID for c in cut], cornerradius=4),
+        marker=dict(color=solid, cornerradius=4),
         text=[f"{p:.0%} · {c:,}" for c, p in zip(counts, share)],
-        textposition="outside", textfont=dict(size=12, color=[AMBER_INK if c else INK for c in cut]),
+        textposition="outside", textfont=dict(size=12, color=ink),
         cliponaxis=False, hoverinfo="text",
         hovertext=[f"<b>Used the room {n}</b><br>{c:,} of {total:,} renewals ({p:.1%})"
                    for n, c, p in zip(names, counts, share)]))
@@ -300,28 +303,25 @@ CAPTION_TEXT = [
     html.B("No check-out"), " = never checked out, so time used is unknown and left out of the average"]
 
 
-def table_rows(df, days, cell=None, period=None, dates=None, weeks=0, db_path=DEFAULT_DB):
+def table_rows(df, days, cell=None):
     """One row per period: open days, renewals beyond 2 h, renewals per open day, average time used.
-    Per day is left out ('–') for a heatmap cell: a few renewals spread over many days give tiny, unstable numbers.
-    dates = the dashboard's dates for `period` (with the weeks added before / after): that row is counted on those
-    dates and its open days, and named e.g. 'Final exams +1 wk'. Left out: every row is the period itself."""
+    Per day is left out ('–') for a heatmap cell: a few renewals spread over many days give tiny, unstable numbers."""
     rows = []
     for p, name in PERIODS.items():
-        if p == period and dates is not None:
-            s = summarise(df[df["date"].isin(dates)], None, cell)
-            d = int(calendar(db_path)["date"].isin(dates).sum())
-            name = f"{name} +{weeks} wk" if weeks else name
-        else:
-            s, d = summarise(df, p, cell), days.get(p, 0)
+        s, d = summarise(df, p, cell), days.get(p, 0)
         rows.append({"key": p, "period": name, "days": f"{d:,}", "count": f"{s['renewed']:,}",
+                     "rate": f"{s['rate']:.0f}%" if s["rate"] is not None else "–",
                      "per_day": "–" if cell or not d else f"{s['renewed'] / d:.1f}", "mean": hm(s["mean"])})
     return rows
 
 
 # For the team's "Definitions & data notes" section (not shown on the card)
-METHOD = ("Counts renewals with more than 2 h booked in total (first booking + renewal). Time used = check-out − "
-          "booked start, up to the booked end (4 h at most); renewals with no check-out are counted but not averaged. "
-          "Per day = renewals ÷ days the library was open; periods follow periods.py.")
+METHOD = ("Rule 2 is Michael's view (michael_view.py): it counts renewals whose total booked time (first booking + "
+          "renewal) is more than 2 hours, whatever the length of the first booking; a 30-min booking renewed for "
+          "30 min is left out. Periods follow periods.py (midterm and final = the exam week). Per day = these renewals ÷ "
+          "days the library was open in the period; it is not shown for a single heatmap cell. Time used = check-out time − booked start, "
+          "counted up to the booked end (4 h at most); renewals without a check-out (status 'checked in') are counted "
+          "but left out of the average. 'Left before 2 h' = booked more than 2 h in total but checked out within 2 h.")
 
 # ---------------------------------------------------------------------------
 # 4. Layout and callbacks (what the team dashboard imports). Same type scale as the other rule cards.
@@ -342,7 +342,7 @@ CELL = {"padding": "6px 8px 6px 0", "borderBottom": "1px solid #eeeeee", "textAl
 
 
 TABLE_COLS = [("period", "Period"), ("count", "Renewals"), ("days", "Open days"), ("per_day", "Per day"),
-              ("mean", "Average time")]          # Renewals ÷ Open days = Per day, read left to right
+              ("mean", "Average time")]          # 12/18 (TA): open days instead of the rate
 
 
 def build_table(rows, chosen):

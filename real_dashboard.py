@@ -819,7 +819,8 @@ def update_michael(scope, renew, on):
     cap = [badge(["2"]), " ",
            (f"Limit {renew} min: stays over {hm_short(120 + renew)} (amber) cut short"
             if limit is not None else "Limit as now (2 h): no stay is cut short")]
-    table = michael_table(michael_table_rows(MICHAEL, MICHAEL_DAYS), scope["period"])
+    table = michael_table(michael_table_rows(MICHAEL, MICHAEL_DAYS, None, scope["period"], scope["dates"],
+                                             abs(scope["start"]) + abs(scope["end"]), DB), scope["period"])
     return name(scope, PERIODS), hero, note, cap, fig, table, M_FOOT
 
 

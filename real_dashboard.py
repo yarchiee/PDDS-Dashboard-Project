@@ -381,6 +381,11 @@ body{{margin:0;background:{PAGE}}}
 #ivy-heatmap {{min-height: 0 !important; flex: 1 1 0 !important}}
 #ivy-view details {{margin-top: 2px !important}}
 #t0-note, #t1-note, #t2-note, #t3-note {{display: none}}
+#kelly-view, #michael-view, #ready-view {{display: flex; flex-direction: column}}
+#kelly-cap, #michael-cap, #ready-rule {{margin-top: auto !important; padding-top: 6px; font-size: 13px !important;
+  color: {MUTED} !important}}
+#kelly-cap details {{font-size: 12px; margin-top: 4px}}
+#kelly-cap, #michael-cap, #ready-rule {{line-height: 1.5}}
 #kelly-where, #michael-where, #ready-where {{display: none}}
 """
 
@@ -851,7 +856,7 @@ READY = load_participation(DB)
 
 
 @app.callback(Output("ready-hero", "children"), Output("ready-body", "children"), Output("ready-where", "children"),
-              Output("ready-body", "style"),
+              Output("ready-rule", "children"), Output("ready-body", "style"),
               Output("ready-all", "style"), Output("ready-all", "children"),
               Input("scope", "data"), Input("rule-cap", "value"), Input("ready-tab", "value"), ON)
 def update_ready(scope, cap, tab, on):
@@ -864,7 +869,9 @@ def update_ready(scope, cap, tab, on):
     show = tab == "all"
     table = ready_all(READY, scope["period"], cap) if show else None
     parts = ready_card(s, cap, unit_text(scope["period"]), ranked, bool(on), RULE_CHART_HEIGHT)
-    return (parts[0], parts[1:], where,
+    share = f"{s['people_share']:.0f}% go over, joining {s['seat_share']:.0f}% of bookings"
+    rule = [badge(["3"]), " ", (f"Cap {cap}: {share} (amber)" if on else f"Rules off · over {cap}: {share}")]
+    return (parts[0], parts[1:], where, rule,
             {"display": "none"} if show else {}, {} if show else {"display": "none"}, table)
 
 

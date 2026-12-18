@@ -212,13 +212,11 @@ def card_children(s, cap, unit_text, ranked=None, rules=True, height=118):
         return [html.P("No completed bookings on these dates.", style=MUTED_TEXT)]
     p = s["people_share"]
     label = lambda v: f"{v:.0f}%"
-    ink = AMBER_INK if rules else PURPLE
     hero = html.Div(style={"display": "flex", "alignItems": "baseline", "gap": "10px", "flexWrap": "wrap",
                            "margin": "4px 0 2px"}, children=[
         html.Span(f"{cap} times", style=BIG),          # 12/18: the cap first, the number people set
-        html.Span(["max · ", html.B(label(p), style={"color": ink}), " go over, joining ",
-                   html.B(label(s["seat_share"]), style={"color": INK}), " of bookings"],
-                  style=MUTED_TEXT, title=f"More than {cap} bookings {unit_text}")])
+        html.Span(f"max {unit_text}", style=MUTED_TEXT,
+                  title=f"{label(p)} of users book more than {cap} times, joining {label(s['seat_share'])} of bookings")])
     solid, stripes = (AMBER, STRIPES) if rules else (PURPLE, PURPLE_STRIPES)
     keys = html.Div(style={**SMALL, "display": "flex", "gap": "12px", "color": "#444", "whiteSpace": "nowrap",
                            "overflow": "hidden"}, children=[
@@ -322,6 +320,7 @@ def ready_layout(cap_control=True):
                        labelStyle={"marginRight": "14px", "cursor": "pointer", "fontSize": "13px"}),
         html.Div(id="ready-body"),
         html.Div(id="ready-all", style={"display": "none"}),
+        html.P(id="ready-rule", style={**SMALL, "fontSize": "13px", "margin": "6px 0 0"}),   # the dashboard's rule 3 line
         html.Details([html.Summary("How Rule 3 is counted", style={"cursor": "pointer"}),
                       html.P(FOOTNOTE, style={"margin": "4px 0 0"})], style=FOOT),
     ])

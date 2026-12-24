@@ -1,16 +1,16 @@
 """
-Team 05 - NTHU Main Library discussion rooms, on the REAL library data (trial branch).
+Team 05 - NTHU Main Library discussion rooms, on the REAL library data.
 
 User     : library staff who set the discussion-room rules.
 Decision : which booking rules should change, and in which periods?
 Layout   : one 1440 x 900 screen (12/18): header with the period, Ivy's week offsets and a Rules button
-           -> 3 KPI cards: booking rate, no-show rate, average stay with renewal (Michael)
+           -> 4 KPI cards: booking rate, no-show rate, typical cancel time, average stay with renewal
            -> When are rooms busiest? Ivy's heatmap for the whole period; the rules' effects show at once
               as outlines (full hours freed / still full) without covering the values; details in the hover
            -> RULE 1 Kelly (cancellations, rooms left early) · RULE 2 Michael (renewals) · RULE 3 Ready
               (booking cap), each with This period / All periods
-           -> the Rules button opens the rule settings in a window over the page: 1 cancel deadline and early
-              release, no-show wait (heatmap), 2 renewal limit, 3 booking cap; people limited and room time
+           -> the Rules button opens the rule settings in a window over the page: no-show wait
+              (heatmap), 1 cancel deadline, 2 renewal limit, 3 booking cap; people limited and room time
               given back per rule and in total. Every view follows these settings.
 Colours  : NTHU purple #6D2077 = booking data (heatmap, headline numbers) · amber #E39B2B = where a rule
            applies · grey #D3D1C7 = other. Amber and grey are below 3:1 on white, so their bars are labelled.
@@ -20,7 +20,7 @@ Key definitions (all from data/private/team05_real.db, opened read-only)
 * Not checked in : no-show cancelled by the system + bookings still 'not checked in'.
 * Room held      : a booking holds its room from start to end (renewals included); a no-show holds it
                    from the start until the system cancels the booking.
-* Booking rate   : checked-in room-hours / open room-hours, Ivy's definition (see ivy_view.py).
+* Booking rate   : booked room-hours (not cancelled, no-shows included) / open room-hours (see ivy_view.py).
 * Full half-hour : an open half-hour in which all 14 rooms were held at some point.
 * Booking cap N  : a used booking is over the cap if, for any of its members, it is their (N+1)th or later
                    used booking in the unit, in time order (Ready's view): regular weeks per week (Sun-Sat),
@@ -29,7 +29,7 @@ Key definitions (all from data/private/team05_real.db, opened read-only)
 * No-show wait W : the system releases a booked room nobody checked into W minutes after the start.
                    Groups that checked in more than W minutes late would lose the room (people limited).
                    Bookings that ended early show their check-out time instead, so that count is a minimum.
-* Early release  : the room is freed when a group checks out 15+ min early (Kelly's definition).
+* Early release  : no longer a rule (12/18 TA feedback), always off; rooms left early are only shown in Rule 1.
 * Cancel deadline X: no cancelling less than X min before the start; late cancellations whose room then
                    stayed empty, in half-hours that were full before the cancel (the cancelled booking counted back
                    in, all 14 rooms booked), count as room time given back; the people who cancelled them as people
